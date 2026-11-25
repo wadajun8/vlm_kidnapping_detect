@@ -3,12 +3,17 @@ project(vlm_kidnapping_detect)
 
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(geometry_msgs REQUIRED)
 # ※ find_package(ament_cmake_python REQUIRED) は削除
 
 # カスタムサービスのビルド
 # （ここで自動的にPython用のサービスモジュールも生成されます）
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SaveOverlayImage.srv"
+  "msg/VlmJudgment.msg"
+  "msg/KidnapBelief.msg"
+  DEPENDENCIES builtin_interfaces geometry_msgs
 )
 
 # ※ ament_python_install_package(${PROJECT_NAME}) は削除（これが衝突の原因）
@@ -22,6 +27,8 @@ set(NODES
   "camera_server:vlm_kidnapping_detect/camera_server/camera_server_node.py"
   "collect_dataset:data_collection/collect_dataset.py"
   "record_environment:data_collection/record_environment.py"
+  "vlm_judge_node:vlm_kidnapping_detect/detector/vlm_judge_node.py"
+  "kidnap_recovery_node:vlm_kidnapping_detect/detector/kidnap_recovery_node.py"
 )
 foreach(node IN LISTS NODES)
   string(REPLACE ":" ";" node "${node}")
@@ -32,6 +39,18 @@ foreach(node IN LISTS NODES)
   install(CODE "execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
     ${script_name} \$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/${PROJECT_NAME}/${exec_name})")
 endforeach()
+
+# ノードが import するモジュール（ノードと同じ lib/<pkg> に置く）
+install(FILES
+  vlm_kidnapping_detect/detector/belief.py
+  vlm_kidnapping_detect/detector/worker_client.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+# プロンプト（vlm_judge_node が使う。ai_token_program/prompts/ からそのままコピーしたもの）
+install(DIRECTORY prompts/
+  DESTINATION share/${PROJECT_NAME}/prompts
+)
 
 # launchファイル
 install(DIRECTORY launch/

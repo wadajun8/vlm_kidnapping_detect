@@ -6,6 +6,7 @@ VLMを用いて誘拐ロボット問題を検知するROS2パッケージ。
 - マップ・自己位置・LiDARを重畳した画像のパブリッシュ（`superposition`）
 - USBカメラ画像のパブリッシュ（`camera_server`）
 - カスタムサービスを利用した重畳画像・カメラ画像の連続保存
+- 重畳画像を VLM（Claude）に判定させ、誘拐と判断したら MCL をリセットする（`vlm_judge_node`・`kidnap_recovery_node`）
 
 ## ノード一覧
 
@@ -13,6 +14,8 @@ VLMを用いて誘拐ロボット問題を検知するROS2パッケージ。
 | --- | --- | --- |
 | `superposition` | `superposition` / `superposition_node` | 地図・パーティクル・LiDARを重畳した画像を配信し、保存サービスを提供 |
 | `camera_server` | `camera_publisher` / `camera_server_node` | USBカメラの画像を `/camera/color/image_raw` へ配信 |
+| `vlm_judge_node` | `vlm_judge_node` | 重畳画像を一定の間隔で Claude に送り、「正常／誘拐状態」を `/vlm_judgment` へ配信 |
+| `kidnap_recovery_node` | `kidnap_recovery_node` | 判定から誘拐の確率を更新し、しきい値を超えたら `/initialpose`・`/global_localization` でリセット |
 
 ## クイックスタート
 
@@ -192,6 +195,134 @@ ros2 service call /save_overlay_image vlm_kidnapping_detect/srv/SaveOverlayImage
 - カメラ画像は重畳画像より遅れて届く（高解像度だと 0.1〜0.3 秒程度）ため、組にするカメラ画像は
   重畳画像の時刻より後の画像が届くまで確定せず、カメラ画像を受信するたびに選び直します。
   重畳画像の生成直後に保存した場合は、その時点で最も近い画像が使われます。
+
+## 誘拐の検知と復帰（vlm_judge_node・kidnap_recovery_node）
+
+emcl2 は改造せず、2 つのノードを足すだけで動きます。superposition（`/vlm_context_image`）と emcl2 が動いている前提です。
+
+### 全体のつながり（トピック・サービス）
+
+```
+ ┌──────────── ロボット / シミュレータ ────────────┐
+ │  /scan ──────────┬──────────────▶ emcl2           │
+ │  /odom（TF odom→base_footprint）─▶  │             │
+ │  /map ───────────┤                  │ /particlecloud
+ │  /camera/color/image_raw            │ TF map→odom  │
+ └──────────────────┼──────────────────┼─────────────┘
+                    ▼                  ▼
+            ┌─────────────────────────────────┐
+            │ superposition_node               │ sub: /map, /scan, /particlecloud,
+            │ 地図＋パーティクル＋LiDAR の重畳 │      /camera/color/image_raw
+            └───────────────┬─────────────────┘
+                            │ pub: /vlm_context_image
+                            ▼
+ ┌─────────────────────────────────────┐  HTTPS   ┌──────────────────┐
+ │ vlm_judge_node                      │ ───────▶ │ Claude（Worker） │
+ │ interval_sec ごとに画像を送る       │ ◀─────── │ 「判定：正常 /   │
+ │ 送った瞬間に TF から位置を控える    │          │   誘拐状態」     │
+ │  map→base_footprint（推定位置）     │          └──────────────────┘
+ │  odom→base_footprint（オドメトリ）  │
+ └──────────────┬──────────────────────┘
+                │ pub: /vlm_judgment（VlmJudgment：sent → done）
+                ▼                          ▲ sub: /kidnap_belief
+ ┌─────────────────────────────────────┐   │ （holding の間は送らない）
+ │ kidnap_recovery_node                │───┘
+ │ 誘拐の確率を更新し、しきい値を      │ pub: /kidnap_belief（KidnapBelief）
+ │ 超えたらリセットする                │
+ └──────┬───────────────────┬──────────┘
+        │ pub: /initialpose │ call: /global_localization（std_srvs/Empty）
+        ▼                   ▼
+      emcl2 のパーティクルを置き直す
+```
+
+### 判定は返った順に使う
+
+応答の時間はばらつく（数秒〜100 秒）ので、待たずに返った順に使います。すでに使った判定より前の時刻の画像の判定が後から返ったら、記録だけして使いません。
+
+```
+画像の時刻 →   0s    5s    10s   15s
+送る           #0    #1    #2    #3
+               │     │     │     │
+返る順        ─┼─────┼──▶ ① #1 を使う
+               │     └────────▶ ② #2 を使う
+               └────────────────────▶ #0 は #2 より古い → 使わない
+                                 └──▶ ③ #3 を使う
+```
+
+### 誘拐の確率（予測 → 更新）
+
+判定 1 回ごとに、まず「その間に誘拐されたかもしれない」分（q）を足し、次に VLM の答えで更新します。
+予測があるので、「正常」が長く続いても確率は 0 に張り付きません。
+
+```
+誘拐の確率
+ 1.0 ┤                                   ● 0.84 ← しきい値を超えた → リセット
+ 0.6 ┤─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  threshold
+     │                           ● 0.41
+0.04 ┤ ●──●──●──●──●──●──●──●            ← 「正常」が続くと落ち着く値
+ 0.0 ┼──┬──┬──┬──┬──┬──┬──┬──┬───┬───┬──
+       正常 …                    誘拐  誘拐
+                                 状態  状態
+  予測：b ← b + (1 − b)·q
+  更新：b ← L·b / (L·b + L'·(1 − b))
+（数値は config/vlm_detector.yaml の既定値のとき）
+```
+
+### リセットの段階
+
+```
+     しきい値を超えた
+            │
+   段階 0 ──┼──▶ 戻す先 = 最後に「正常」と答えた画像の推定位置 ⊕ そこから今までの odom の差
+            │         │
+            │         ▼
+            │    /initialpose ──▶ 段階 1 ──▶ hold_sec 待つ
+            │                                    │
+            │      また超えた ◀───────────────────┘
+            │         │
+            │         ▼
+            │    /global_localization ──▶ 段階 2 ──▶ hold_sec 待つ（また超えたら繰り返す）
+            │
+   「正常」が stage_reset_sec 続いたら段階 0 に戻る
+   戻す先がない・odom が引けないときは、段階 0 からいきなり /global_localization
+```
+
+- 体ごと運ばれる誘拐（ぶつかる・持ち上げられるなど）は odom に出ないので、段階 1 では戻せず、段階 2 に頼ることになる
+- `hold_sec` の間は画像を送らず、それより前の時刻の画像の判定は使わない（リセット直後の、パーティクルが散らばった画像を誘拐と判定し続けないため）
+
+```bash
+# Worker の WORKER_URL・APP_ACCESS_TOKEN を source した端末で
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-4-5
+```
+
+パラメータの既定値は `config/vlm_detector.yaml` にあります。記録は `~/.ros/vlm_detector/<起動した日時>/` の `judge/`（judgments.jsonl・送った画像・応答）と `recovery/`（belief.jsonl）に残ります。
+
+### vlm_judge_node
+
+- `interval_sec`（既定 5 秒）ごとに、最新の重畳画像（`use_camera` のときはカメラ画像も）を並列に送る
+- 送る瞬間に、画像の時刻の `map→base_footprint`（推定位置）と `odom→base_footprint` を TF から控え、判定と一緒に出す
+- プロンプトは `prompts/v2_overlay.md`・`prompts/v2_overlay_camera.md`（`prompt_file` で変えられる）
+- `/kidnap_belief` の `holding` が true のあいだ（リセット後に待っているあいだ）は送らない
+
+### kidnap_recovery_node
+
+- 判定は返ってきた順にすぐ使い、誘拐の確率 b を更新する。すでに使った判定より前の時刻の画像の判定が後から返ったら使わない（読めなかった回も使わない）
+  - 予測：`b ← b + (1 − b)·q`（判定 1 回の間に誘拐される確率 q）
+  - 更新：`b ← L·b / (L·b + L'·(1 − b))`（L・L' は `p_kid_given_kid`・`p_kid_given_normal` から）
+- b が `threshold` を超えたら
+  - 段階 0 → 1：戻す先の判定（`anchor_mode`）の推定位置に、そこから今までの odom の差を足して `/initialpose` に送る
+  - 段階 1・2 → 2：`/global_localization` を呼ぶ
+  - その後 `hold_sec` 待ち、それまでの時刻の画像の判定は使わない。「正常」が `stage_reset_sec` 続いたら段階 0 に戻る
+- `anchor_mode`：`last_normal`（最後に「正常」と答えた画像、既定）／`last_below_baseline`／`last_below_threshold`
+
+### メッセージ
+
+| topic | 型 | 内容 |
+| --- | --- | --- |
+| `/vlm_judgment` | `vlm_kidnapping_detect/msg/VlmJudgment` | 判定 1 回分（送ったとき `sent`、返ったとき `done`） |
+| `/kidnap_belief` | `vlm_kidnapping_detect/msg/KidnapBelief` | 誘拐の確率・段階・待っているか |
 
 ## ログ出力
 

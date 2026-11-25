@@ -5,3 +5,4 @@ CLAUDE.local.md
 NEXT.md
 .claude/
 CLAUDE_WORKER_DEV_GUIDE.md
+__pycache__/
