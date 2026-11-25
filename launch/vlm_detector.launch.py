@@ -6,6 +6,7 @@ WORKER_URL・APP_ACCESS_TOKEN を source した端末で起動する。
   ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
   ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
   ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-4-5
+  ros2 launch vlm_kidnapping_detect vlm_detector.launch.py localizer:=amcl     # 全域リセットを amcl の service にする
 
 記録は out_dir（既定は ~/.ros/vlm_detector/<起動した日時>/）の judge/ と recovery/ に残る。
 """
@@ -18,7 +19,10 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
+GLOBAL_RESET_SERVICES = {'emcl2': '/global_localization', 'amcl': '/reinitialize_global_localization'}
+
 ARGS = {
+    'localizer': ('emcl2', 'emcl2 または amcl（全域リセットの service が変わる）'),
     'dry_run': ('false', 'true ならリセットを呼ばない'),
     'use_sim_time': ('true', 'シミュレータなら true'),
     'use_camera': ('false', 'カメラ画像も送るか'),
@@ -33,6 +37,9 @@ def launch_nodes(context):
     config = PathJoinSubstitution([FindPackageShare('vlm_kidnapping_detect'), 'config', 'vlm_detector.yaml'])
     out = Path(get('out_dir') or Path.home() / '.ros' / 'vlm_detector' / datetime.now().strftime('%Y_%m%d_%H%M%S'))
     sim = get('use_sim_time').lower() == 'true'
+    localizer = get('localizer')
+    if localizer not in GLOBAL_RESET_SERVICES:
+        raise RuntimeError(f'localizer は {list(GLOBAL_RESET_SERVICES)} のどれか: {localizer}')
     return [
         Node(package='vlm_kidnapping_detect', executable='vlm_judge_node', name='vlm_judge_node',
              output='screen', emulate_tty=True,
@@ -42,7 +49,8 @@ def launch_nodes(context):
         Node(package='vlm_kidnapping_detect', executable='kidnap_recovery_node', name='kidnap_recovery_node',
              output='screen', emulate_tty=True,
              parameters=[config, {'use_sim_time': sim, 'out_dir': str(out / 'recovery'),
-                                  'dry_run': get('dry_run').lower() == 'true'}]),
+                                  'dry_run': get('dry_run').lower() == 'true',
+                                  'global_localization_service': GLOBAL_RESET_SERVICES[localizer]}]),
     ]
 
 

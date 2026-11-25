@@ -63,9 +63,9 @@ class VlmJudgeNode(Node):
         self.use_camera = p('use_camera', False).value
         prompt_file = p('prompt_file', '').value                      # 空ならカメラの有無で v2 を選ぶ
         self.interval_sec = p('interval_sec', 5.0).value
-        self.max_in_flight = p('max_in_flight', 4).value
-        timeout_sec = p('timeout_sec', 120.0).value
-        max_retries = p('max_retries', 1).value
+        self.max_in_flight = p('max_in_flight', 6).value
+        timeout_sec = p('timeout_sec', 60.0).value
+        max_retries = p('max_retries', 2).value
         self.camera_tolerance_sec = p('camera_tolerance_sec', 0.2).value
         self.overlay_topic = p('overlay_topic', '/vlm_context_image').value
         self.camera_topic = p('camera_topic', '/camera/color/image_raw').value

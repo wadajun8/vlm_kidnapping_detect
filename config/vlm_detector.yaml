@@ -10,9 +10,9 @@ vlm_judge_node:
     use_camera: false             # true でカメラ画像も送る（プロンプトは v2_overlay_camera.md）
     prompt_file: ""               # 空ならパッケージの prompts/v2_overlay(.md / _camera.md) を使う
     interval_sec: 5.0             # 判定の間隔（use_sim_time なら シミュレーション時間）
-    max_in_flight: 4              # 同時に待つ応答の上限
-    timeout_sec: 120.0
-    max_retries: 1                # 429・5xx・通信エラーのときの再試行
+    max_in_flight: 6              # 同時に待つ応答の上限
+    timeout_sec: 60.0             # これより遅い応答は、返っても新しい判定に追い越されていて使われにくい
+    max_retries: 2                # 429・5xx・通信エラー（ConnectionError など）のときの再試行
     camera_tolerance_sec: 0.2
     overlay_topic: /vlm_context_image
     camera_topic: /camera/color/image_raw
@@ -39,7 +39,7 @@ kidnap_recovery_node:
     hold_sec: 10.0                # リセットの後に待つ長さ（仮）
     stage_reset_sec: 30.0         # 「正常」がこれだけ続いたら段階 0 に戻す（仮）
     dry_run: false
-    global_localization_service: /global_localization
+    global_localization_service: /global_localization   # amcl は /reinitialize_global_localization（launch の localizer:=amcl）
     map_frame: map
     odom_frame: odom
     base_frame: base_footprint

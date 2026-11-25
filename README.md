@@ -295,6 +295,7 @@ emcl2 は改造せず、2 つのノードを足すだけで動きます。superp
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-4-5
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py localizer:=amcl     # amcl のとき（全域リセットは /reinitialize_global_localization）
 ```
 
 パラメータの既定値は `config/vlm_detector.yaml` にあります。記録は `~/.ros/vlm_detector/<起動した日時>/` の `judge/`（judgments.jsonl・送った画像・応答）と `recovery/`（belief.jsonl）に残ります。
