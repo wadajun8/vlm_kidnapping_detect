@@ -6,6 +6,9 @@ sim_collection.launch.py を起動した状態で、1条件（localizer × mode�
   mode=normal      : 誘拐を起こさず走行するだけ
   mode=teleport    : 走行中に Gazebo 上のロボット本体を強制移動する（本当の誘拐）
   mode=initialpose : 本体はそのままで、/initialpose で推定側だけ誤った姿勢へ移す
+  mode=global_reset : 誘拐はせず、MCL の全域リセット（emcl2: /global_localization、
+                      amcl: /reinitialize_global_localization）を呼んでパーティクルを地図全体にばらまく
+                      （VLM のきっかけで全域リセットしたときに集まり直せるかの確かめ、2026/11/25〜）
 
 /vlm_context_image を受信するたびに、時刻が最も近いカメラ画像・正解姿勢（Gazebo）・推定姿勢（TF）を
 対応付けて保存し、正解と推定の誤差からラベル（normal / ambiguous / kidnapped）を付ける。
@@ -47,12 +50,15 @@ from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
-from std_srvs.srv import SetBool
+from std_srvs.srv import Empty, SetBool
 from tf2_ros import Buffer, TransformException, TransformListener
 import yaml
 
 LOCALIZER_NODES = {'amcl': '/amcl', 'emcl2': '/emcl2'}
-MODES = ('normal', 'teleport', 'initialpose')
+MODES = ('normal', 'teleport', 'initialpose', 'global_reset')
+# mode=global_reset で呼ぶ全域リセットのサービス（どちらも std_srvs/Empty、MCL のコードは変えない）
+GLOBAL_RESET_SERVICES = {'amcl': '/reinitialize_global_localization',
+                         'emcl2': '/global_localization'}
 CSV_FIELDS = [
     'frame', 'stamp', 't_episode', 'phase', 't_since_event', 'label',
     'err_pos_m', 'err_yaw_deg',
@@ -198,6 +204,8 @@ class DatasetCollector(Node):
         self.set_state_cli = self.create_client(
             SetEntityState, '/gazebo/set_entity_state', callback_group=group)
         self.motor_cli = self.create_client(SetBool, '/motor_power', callback_group=group)
+        self.global_reset_cli = self.create_client(
+            Empty, GLOBAL_RESET_SERVICES[args.localizer], callback_group=group)
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose',
                                        callback_group=group)
         self.goal_handle = None
@@ -378,6 +386,10 @@ class DatasetCollector(Node):
         cov[35] = math.radians(std['yaw_deg']) ** 2
         msg.pose.covariance = cov
         self.initialpose_pub.publish(msg)
+
+    def global_reset(self) -> None:
+        self.get_logger().info(f'全域リセットを呼びます: {self.global_reset_cli.srv_name}（std_srvs/Empty）')
+        self.call(self.global_reset_cli, Empty.Request())
 
     def motor_on(self) -> None:
         # raspicat_sim は cmd_vel が60秒途切れるとモータを切るため、毎エピソード入れ直す
@@ -579,7 +591,12 @@ class ConditionRunner:
                  'gt_before': gt_before.as_dict(),
                  'est_before': est_before.as_dict() if est_before else None,
                  'planned_t_episode': round(pre_sec, 3)}
-        if self.args.mode != 'normal':
+        if self.args.mode == 'global_reset':
+            node.global_reset()
+            event.update({'global_reset_service': node.global_reset_cli.srv_name,
+                          'err_pos_before_m': round(gt_before.dist(est_before), 3)
+                          if est_before else None})
+        elif self.args.mode != 'normal':
             kind, target = self.sample_kidnap(gt_before)
             if self.args.mode == 'teleport':
                 node.teleport(target)

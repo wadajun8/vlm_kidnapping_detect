@@ -183,6 +183,8 @@ def collect_environment(localizer: Optional[str]) -> Dict[str, Any]:
             'nvidia_driver': run(['cat', '/proc/driver/nvidia/version']).split('\n')[0],
             # NVIDIA のカーネルモジュールとライブラリの版が食い違うと GLX が使えないため mesa で描画することがある
             'opengl_vendor_library': os.environ.get('__GLX_VENDOR_LIBRARY_NAME', '(default)'),
+            # 画面を内蔵 GPU で描画する構成では、1 のとき Gazebo の描画を NVIDIA に回している（PRIME render offload）
+            'nv_prime_render_offload': os.environ.get('__NV_PRIME_RENDER_OFFLOAD', '(unset)'),
         },
         'software': {
             'ros_distro': os.environ.get('ROS_DISTRO'),
@@ -205,6 +207,7 @@ def environment_markdown(records: List[Dict[str, Any]]) -> str:
                     ['メモリ', f'{m["memory_gb"]} GB'], ['GPU', ' / '.join(m['gpus'])],
                     ['NVIDIA ドライバ', m['nvidia_driver']],
                     ['OpenGL ベンダライブラリ', m['opengl_vendor_library']],
+                    ['NVIDIA への描画オフロード', m['nv_prime_render_offload']],
                     ['ROS 2', s['ros_distro']], ['Gazebo', s['gazebo']],
                     ['Python', s['python']], ['OpenCV', s['opencv']],
                 ], ['項目', '値']), '', '### リポジトリ', '',
@@ -324,6 +327,8 @@ def collect_conditions(condition_dir: Path) -> Dict[str, Any]:
             'normal': '誘拐を起こさず自律走行のみ',
             'teleport': '走行中に Gazebo 上のロボット本体を強制移動（/gazebo/set_entity_state）',
             'initialpose': '本体はそのままで、/initialpose に誤った姿勢を送り推定側だけを移動',
+            'global_reset': '誘拐はせず、MCL の全域リセット（emcl2: /global_localization、'
+                            'amcl: /reinitialize_global_localization）でパーティクルを地図全体にばらまく',
         }[run_info['mode']],
         'reset_setting': reset_setting(localizer, load_params(params_dir, localizer)),
         'simulation': {
@@ -352,7 +357,7 @@ def collect_conditions(condition_dir: Path) -> Dict[str, Any]:
                 f'{cfg["goal_distance_m"][0]}〜{cfg["goal_distance_m"][1]} m、到達・失敗したら次を送る',
             'initialpose_std': cfg['initialpose_std'],
         },
-        'kidnap': cfg['kidnap_types'] if run_info['mode'] != 'normal' else None,
+        'kidnap': cfg['kidnap_types'] if run_info['mode'] not in ('normal', 'global_reset') else None,
         'label_thresholds': cfg['label'],
         'camera_sync_tolerance_sec': cfg['camera_sync_tolerance_sec'],
         'ground_truth': 'Gazebo の /gazebo/get_entity_state（20Hz で取得し、重畳画像の時刻に最も近い値）',
@@ -414,14 +419,18 @@ def conditions_markdown(c: Dict[str, Any]) -> str:
            ], ['項目', '値']), '']
     if c['kidnap']:
         k = c['kidnap']
+        # 設定にある種類だけを書く（run_offset_check.bash のように 1 種類だけのこともある）
+        rows = []
+        if 'small' in k:
+            rows.append(['small', f'{k["small"]["distance_m"][0]}〜{k["small"]["distance_m"][1]} m, '
+                                  f'{k["small"]["yaw_deg"][0]}〜{k["small"]["yaw_deg"][1]}°'])
+        if 'large' in k:
+            rows.append(['large', f'{k["large"]["min_distance_m"]} m 以上離れた自由空間, 向きはランダム'])
+        if 'rotation' in k:
+            rows.append(['rotation', f'位置そのまま, {k["rotation"]["abs_yaw_deg"][0]}〜'
+                                     f'{k["rotation"]["abs_yaw_deg"][1]}°'])
         out += ['## 誘拐（種類は一様に選択、量は誘拐直前の正解姿勢からの相対量）', '',
-                md_table([
-                    ['small', f'{k["small"]["distance_m"][0]}〜{k["small"]["distance_m"][1]} m, '
-                              f'{k["small"]["yaw_deg"][0]}〜{k["small"]["yaw_deg"][1]}°'],
-                    ['large', f'{k["large"]["min_distance_m"]} m 以上離れた自由空間, 向きはランダム'],
-                    ['rotation', f'位置そのまま, {k["rotation"]["abs_yaw_deg"][0]}〜'
-                                 f'{k["rotation"]["abs_yaw_deg"][1]}°'],
-                ], ['種類', '量']), '']
+                md_table(rows, ['種類', '量']), '']
     out += ['## ラベル（正解と推定の誤差から毎フレーム自動付与）', '',
             md_table([
                 ['kidnapped', f'位置 > {label["kidnapped"]["pos_m"]} m または '

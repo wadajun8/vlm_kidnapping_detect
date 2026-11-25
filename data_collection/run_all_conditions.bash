@@ -46,6 +46,12 @@ if [ -z "${__GLX_VENDOR_LIBRARY_NAME:-}" ] && nvidia-smi 2>&1 | grep -q "mismatc
     echo "NVIDIA ドライバの版の不一致を検出したため mesa で描画します"
     export __GLX_VENDOR_LIBRARY_NAME=mesa
 fi
+# 画面を内蔵 GPU (AMD) で描画する構成（hybrid）では、明示しないと Gazebo も内蔵 GPU で描画される。
+# NVIDIA が使えるときは PRIME render offload で NVIDIA に描画させる
+if [ -z "${__GLX_VENDOR_LIBRARY_NAME:-}" ] && nvidia-smi > /dev/null 2>&1; then
+    export __NV_PRIME_RENDER_OFFLOAD=1
+    export __GLX_VENDOR_LIBRARY_NAME=nvidia
+fi
 
 SIM_PID=""
 stop_sim() {
