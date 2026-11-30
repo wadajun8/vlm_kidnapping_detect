@@ -1,0 +1,172 @@
+# 起動の手順書（VLM で誘拐を検知・復帰させる）
+
+sim か実機で、VLM の誘拐の検知と復帰を動かすまでの手順です。引数の詳しい説明は [README の「まとめて起動する」](../README.md#まとめて起動するvlm_detector_bringuplaunchpy) にあります。
+
+- 使う launch：`vlm_detector_bringup.launch.py`（sim／実機の一式と、検知の 2 つのノードを 1 回で起動する）
+- 端末の数：sim は 1 つ、実機は 2 つ（raspicat 側と PC 側）
+
+---
+
+## 0. はじめに 1 回だけやること
+
+### 0-1. パッケージを取ってくる
+
+ワークスペース（例：`~/raspicat2`）の `src/` に、次のリポジトリを置きます。
+
+| パッケージ | 取ってくる先 |
+| --- | --- |
+| `vlm_kidnapping_detect` | [wadajun8/vlm_kidnapping_detect](https://github.com/wadajun8/vlm_kidnapping_detect) |
+| `raspicat_navigation` | [wadajun8/raspicat_slam_navigation](https://github.com/wadajun8/raspicat_slam_navigation) の **`vlm_kidnapping_detect` ブランチ** |
+| `emcl2` | [ryuichiueda/emcl2_ros2](https://github.com/ryuichiueda/emcl2_ros2)（作者の環境は手を入れた版。上流版で同じように動くかは未確認） |
+| `raspicat_gazebo`（sim） | [rt-net/raspicat_sim](https://github.com/rt-net/raspicat_sim) |
+| `raspicat_description`・`raspicat`（実機） | CIT-Autonomous-Robot-Lab/raspicat_description・raspicat_ros（`ros2` ブランチ） |
+
+```bash
+cd ~/raspicat2/src
+git clone https://github.com/wadajun8/vlm_kidnapping_detect.git
+git clone -b vlm_kidnapping_detect https://github.com/wadajun8/raspicat_slam_navigation.git
+# ほかのパッケージも同じように clone する
+```
+
+### 0-2. ビルドする
+
+```bash
+cd ~/raspicat2
+source /opt/ros/humble/setup.bash
+rosdep install --from-paths src -i -y
+colcon build --symlink-install
+```
+
+### 0-3. API の鍵を用意する
+
+Claude の API を直接使う場合（多くの人はこちら）:
+
+```bash
+pip install anthropic
+```
+
+鍵は、リポジトリの外のファイルに書いておくと毎回打たずに済みます（git に入れないこと）。
+
+```bash
+# ~/.config/vlm_api.env（例。chmod 600 にしておく）
+export ANTHROPIC_API_KEY=<your-key>
+```
+
+Worker 経由で使う場合は、代わりに次の 2 つを書きます。
+
+```bash
+export WORKER_URL=https://<your-worker>
+export APP_ACCESS_TOKEN=<token>
+```
+
+両方書いてあると Worker が使われます（直接にしたいときは起動時に `api:=anthropic`）。
+
+### 0-4. 実機だけ：カメラのデバイス名を調べる
+
+カメラをつないだ機械で調べます。
+
+```bash
+ls /dev/v4l/by-id/          # ...-video-index0 が映像用
+v4l2-ctl --list-devices     # カメラごとのデバイスの一覧
+```
+
+見つけた名前（例：`/dev/v4l/by-id/usb-XXXX-video-index0`）を、`config/camera_server.yaml` の `video_device` に書いておくか、起動のたびに `video_device:=` で渡します。番号（`/dev/video0`）は抜き差しで変わるので、by-id の名前を使ってください。
+
+### 0-5. 実機だけ：地図とパラメータを用意する
+
+- 地図：自分の場所の地図の yaml（`map:=` に絶対パスで渡す）
+- パラメータ：`raspicat_navigation/config/param/emcl2_nav2.param.yaml` をコピーし、初期位置（`initial_pose_x` など）を自分の地図に合わせたもの（`params_file:=` で渡す）
+
+---
+
+## 1. sim で動かす
+
+端末を 1 つ開きます。
+
+```bash
+cd ~/raspicat2
+source install/setup.bash
+source ~/.config/vlm_api.env
+
+# まずはリセットせずに、判定と確率だけ見る（Gazebo の画面も開く）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py dry_run:=true gui:=true
+```
+
+うまく動いているときの目印:
+
+- 端末に `[準備] 送り先 anthropic（api=auto）`（Worker なら `worker`）が出る
+- 5 秒おきに `[送信] #…` と `[受信] #… → 判定：正常` が出る
+- `kidnap_recovery_node` が `[更新] … 誘拐の確率 …` を出す
+
+リセットまで動かすときは `dry_run:=true` を外します。amcl で試すときは `localizer:=amcl` を足します。
+
+別の端末で確かめるとき:
+
+```bash
+ros2 topic echo /vlm_judgment        # 判定
+ros2 topic echo /kidnap_belief       # 誘拐の確率・段階
+```
+
+---
+
+## 2. 実機で動かす
+
+### 2-1. raspicat 側（端末 1）
+
+PC から raspicat に ssh でつなぎ、ドライバと LiDAR を起動します（raspicat_ros の launch。普段使っているコマンドがあればそれで）。
+
+```bash
+ssh <user>@<raspicat のアドレス>
+source ~/raspicat2/install/setup.bash
+ros2 launch raspicat raspicat.launch.py
+```
+
+PC 側から `/scan` と、TF の `odom→base_footprint` が見えることを確かめます。
+
+```bash
+ros2 topic hz /scan
+ros2 run tf2_ros tf2_echo odom base_footprint
+```
+
+### 2-2. PC 側（端末 2）
+
+```bash
+cd ~/raspicat2
+source install/setup.bash
+source ~/.config/vlm_api.env
+
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real dry_run:=true \
+  map:=/home/<user>/maps/my_map.yaml \
+  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml \
+  video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
+```
+
+- rviz が開くので、ずれていれば「2D Pose Estimate」で初期位置を合わせる
+- 起動直後（自己位置が収束する前）の画像も判定に送られます。落ち着くまでは `dry_run:=true` のまま見るのがおすすめです
+- リセットまで動かすときは `dry_run:=true` を外します
+
+---
+
+## 3. 止める・記録を見る
+
+- 止めるときは、各端末で Ctrl-C
+- 記録は `~/.ros/vlm_detector/<起動した日時>/` に残ります
+  - `judge/judgments.jsonl`：判定 1 回ごとの送り先・モデル・判定・トークン数
+  - `judge/responses/`：送った画像と応答の全文
+  - `recovery/belief.jsonl`：誘拐の確率とリセットの内容
+- 記録先を変えるときは `out_dir:=<ディレクトリ>`
+
+---
+
+## 4. うまくいかないとき
+
+| 症状 | 見るところ |
+| --- | --- |
+| `API の環境変数がありません` で止まる | 0-3 の `source ~/.config/vlm_api.env` をしたか |
+| `anthropic のパッケージがありません` | `pip install anthropic` |
+| `robot:=real では map:=… を渡してください` | 実機では `map:=` が必須 |
+| `[送信]` が出ない | `/vlm_context_image` が出ているか（`ros2 topic hz /vlm_context_image`）。`/kidnap_belief` の `holding` が true の間は送らない |
+| 判定が `読めず` ばかり | `judge/responses/` の応答の全文を見る（断られた・形式が違うなど） |
+| 実機でナビが起動しきらない | `nav2_launch` と `localizer` が合っているか、`/scan`・`odom→base_footprint` が来ているか |
+| カメラが `接続できません` | `video_device` が映像用（`...-video-index0`）か、カメラをつないだ機械で `camera_server` が動いているか |
+| amcl なのにリセットが効かない | `localizer:=amcl` を付けたか（全域リセットの service 名が変わる） |

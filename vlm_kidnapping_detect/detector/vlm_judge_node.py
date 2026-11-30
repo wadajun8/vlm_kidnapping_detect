@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""重畳画像を一定の間隔で Claude（Worker 経由）に送り、「正常／誘拐状態」を /vlm_judgment に出すノード。
+"""重畳画像を一定の間隔で Claude（API に直接、または Worker 経由）に送り、「正常／誘拐状態」を /vlm_judgment に出すノード。
 
 - interval_sec ごとに、最新の /vlm_context_image（use_camera のときはカメラ画像も）を並列に送る
 - 送る瞬間に、画像の時刻の map→base_footprint（推定位置）と odom→base_footprint を TF から控え、判定と一緒に出す
 - /kidnap_belief が holding（リセット後に待っている）のあいだは送らない
 - 送ったとき（status=sent）と応答が返ったとき（status=done）に、同じ id で /vlm_judgment を出す
+- 送り先はパラメータ api で選ぶ（auto / anthropic / worker。要る環境変数は worker_client.py の先頭）
 - 送る内容と応答は端末に出し、out_dir に judgments.jsonl・responses/ として残す。トークンと画像の base64 は出さない
 
 既定の条件は連続判定の実験 2026_11_12_seq_claude_opus の「カメラなし」と同じ
@@ -39,7 +40,7 @@ from sensor_msgs.msg import Image  # noqa: E402
 from tf2_ros import Buffer, TransformException, TransformListener  # noqa: E402
 
 from vlm_kidnapping_detect.msg import KidnapBelief, VlmJudgment  # noqa: E402
-from worker_client import VERDICTS, WorkerClient, parse_verdict  # noqa: E402
+from worker_client import VERDICTS, make_client, parse_verdict  # noqa: E402
 
 JUDGMENT_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
 
@@ -56,6 +57,7 @@ class VlmJudgeNode(Node):
     def __init__(self):
         super().__init__('vlm_judge_node')
         p = self.declare_parameter
+        api = p('api', 'auto').value                                   # auto / anthropic / worker
         self.model = p('model', 'claude-opus-5-5').value
         self.max_tokens = p('max_tokens', 16000).value
         self.thinking_adaptive = p('thinking_adaptive', True).value   # adaptive thinking（display summarized）
@@ -89,7 +91,7 @@ class VlmJudgeNode(Node):
         self.out = Path(out_dir).expanduser()
         (self.out / 'responses').mkdir(parents=True, exist_ok=True)
         self.log_file = open(self.out / 'judgments.jsonl', 'a')
-        self.worker = WorkerClient(timeout_sec, max_retries)
+        self.client = make_client(api, timeout_sec, max_retries)
         self.pool = ThreadPoolExecutor(max_workers=self.max_in_flight)
         self.bridge = CvBridge()
         self.lock = threading.Lock()
@@ -110,6 +112,7 @@ class VlmJudgeNode(Node):
         self.create_subscription(KidnapBelief, '/kidnap_belief', self._on_belief, 10)
         self.create_timer(self.interval_sec, self._tick, callback_group=MutuallyExclusiveCallbackGroup())
 
+        print(f'[準備] 送り先 {self.client.name}（api={api}）', flush=True)
         print(f'[準備] モデル {self.model}・送る設定 {json.dumps(self.extra_body, ensure_ascii=False)}', flush=True)
         print(f'[準備] プロンプト {self.prompt_path}（sha256 {self.prompt_sha[:12]}…）・'
               f'画像 {"重畳画像＋カメラ画像" if self.use_camera else "重畳画像のみ"}・'
@@ -191,8 +194,8 @@ class VlmJudgeNode(Node):
         t_img = Time.from_msg(j.stamp).nanoseconds * 1e-9
         stem = f'J{j.id:04d}_{t_img:.1f}'
         rec = {'id': j.id, 'image_stamp': t_img, 'sent_at': datetime.now().isoformat(timespec='seconds'),
-               'model': self.model, 'extra_body': self.extra_body, 'prompt': str(self.prompt_path),
-               'prompt_sha256': self.prompt_sha, 'pose_valid': j.pose_valid}
+               'api': self.client.name, 'model': self.model, 'extra_body': self.extra_body,
+               'prompt': str(self.prompt_path), 'prompt_sha256': self.prompt_sha, 'pose_valid': j.pose_valid}
         if j.pose_valid:
             rec['map_pose'] = [j.map_pose.x, j.map_pose.y, j.map_pose.theta]
             rec['odom_pose'] = [j.odom_pose.x, j.odom_pose.y, j.odom_pose.theta]
@@ -217,7 +220,7 @@ class VlmJudgeNode(Node):
             body = {'model': self.model, **self.extra_body, 'messages': [{'role': 'user', 'content': content}]}
             print(f'[送信] #{j.id} 画像の時刻 {t_img:.1f} → {" ＋ ".join(desc)} ＋ プロンプト {self.prompt_path.name}'
                   f'（{self.model}）', flush=True)
-            res = self.worker.call(body)
+            res = self.client.call(body)
             text = ''.join(b.get('text', '') for b in res.get('content', []) if b.get('type') == 'text')
             verdict = parse_verdict(text)
             j.raw_verdict = verdict or ''

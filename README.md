@@ -290,12 +290,117 @@ emcl2 は改造せず、2 つのノードを足すだけで動きます。superp
 - 体ごと運ばれる誘拐（ぶつかる・持ち上げられるなど）は odom に出ないので、段階 1 では戻せず、段階 2 に頼ることになる
 - `hold_sec` の間は画像を送らず、それより前の時刻の画像の判定は使わない（リセット直後の、パーティクルが散らばった画像を誘拐と判定し続けないため）
 
+### まとめて起動する（vlm_detector_bringup.launch.py）
+
+sim か実機の一式と、検知の 2 つのノードを 1 回で起動します。手順を順番に追うときは [docs/launch_guide.md](docs/launch_guide.md) を見てください。
+
+- `robot:=sim`：`sim_collection.launch.py`（Gazebo＋nav2＋superposition）。地図は iscas_museum に固定です（Gazebo の world とロボットを置く位置が、この地図と組みになっているため）
+- `robot:=real`：`raspicat_navigation` のナビの launch ＋ superposition ＋ camera_server。raspicat とは ssh でつなぐ前提で、ドライバと LiDAR は raspicat 側で別に起動しておきます
+
+#### 引数
+
+| 引数 | 既定 | 内容 |
+| --- | --- | --- |
+| `robot` | `sim` | `sim` か `real` |
+| `localizer` | `emcl2` | `emcl2` か `amcl`。検知のノードにも渡り、全域リセットの service が変わる |
+| `gui` | `false` | sim のとき Gazebo の画面（gzclient）も開く |
+| `use_rviz` | `true` | real のとき rviz を開く |
+| `nav2_launch` | 空 | real だけ。`raspicat_navigation/launch/` の中のファイル名。空なら emcl2 は `real_nav2_emcl2.launch.py`、amcl は `amcl_raspciat_nav2.launch.py`（綴りは実際のファイル名のまま） |
+| `map` | 空 | real だけ・**必須**。地図の yaml の絶対パス |
+| `params_file` | 空 | real だけ。nav2・emcl2 のパラメータの yaml。空ならナビの launch の既定（`emcl2_nav2.param.yaml`。初期位置・パーティクル数は津田沼向けなので、自分の場所のものを渡す） |
+| `video_device` | 空 | real だけ。カメラのデバイス。空なら `config/camera_server.yaml` の値 |
+| `dry_run` | `false` | true ならリセットを呼ばない（判定と確率だけ） |
+| `use_camera` | `false` | カメラ画像も VLM に送るか |
+| `interval_sec` | `5.0` | 判定の間隔 [s] |
+| `model` | `claude-opus-5-5` | モデル名 |
+| `api` | `auto` | `auto` / `anthropic`（Claude の API に直接）/ `worker`。下の「API の設定」 |
+| `out_dir` | 空 | 検知ノードの記録先。空なら `~/.ros/vlm_detector/<起動した日時>/` |
+
+sim で real だけの引数（`nav2_launch`・`map`・`params_file`・`video_device`）を渡すと、無視したことを表示して起動します。一覧は `ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py --show-args` でも見られます。
+
+#### 書き方の例
+
 ```bash
-# Worker の WORKER_URL・APP_ACCESS_TOKEN を source した端末で
+# sim（既定のまま）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py
+
+# sim で、判定と確率だけ見る（リセットしない）・Gazebo の画面も開く
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py dry_run:=true gui:=true
+
+# sim で amcl
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py localizer:=amcl
+
+# 実機（地図・パラメータ・カメラは自分の環境のものに置き換える）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real \
+  map:=/home/<user>/maps/my_map.yaml \
+  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml \
+  video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
+
+# 実機でナビの launch を変える（中身が amcl なら localizer:=amcl も合わせる）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real \
+  nav2_launch:=amcl_raspciat_nav2.launch.py localizer:=amcl map:=/home/<user>/maps/my_map.yaml
+
+# カメラ画像も送り、2 秒おきに判定する
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py use_camera:=true interval_sec:=2.0
+
+# Claude の API に直接送る（Worker の環境変数があっても直接にする）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py api:=anthropic
+```
+
+カメラは、番号（`/dev/video0`）ではなく `/dev/v4l/by-id/` の名前で指定するのがおすすめです。番号は抜き差しで変わりますが、by-id はカメラごとに固定です。
+
+```bash
+ls /dev/v4l/by-id/            # ...-video-index0 が映像用
+v4l2-ctl --list-devices       # カメラごとのデバイスの一覧
+```
+
+いつも同じカメラなら、`config/camera_server.yaml` の `video_device` に書いておけば、毎回渡さずに済みます。
+
+> 起動直後（MCL が収束する前）の画像も判定に送られます。気になるときは `dry_run:=true` で様子を見るか、下の `vlm_detector.launch.py` を、ナビが落ち着いてから別の端末で起動してください。
+
+### API の設定
+
+`vlm_judge_node` は、次のどちらかの環境変数を設定した端末で起動します。値はリポジトリに載せないでください。
+
+```bash
+# Claude の API を直接使う（多くの人はこちら）
+pip install anthropic
+export ANTHROPIC_API_KEY=<your-key>
+
+# Claude Cloudflare Worker 経由で使う（作者の環境）
+export WORKER_URL=https://<your-worker>
+export APP_ACCESS_TOKEN=<token>
+```
+
+- `api:=auto`（既定）は、`WORKER_URL`・`APP_ACCESS_TOKEN` があれば Worker、なければ `ANTHROPIC_API_KEY` で直接送ります。`api:=anthropic`・`api:=worker` で決めることもできます
+- どちらの環境変数もないと、`vlm_judge_node` は設定の仕方を表示して止まります
+- 使った送り先は、起動時の `[準備] 送り先 …` と `judgments.jsonl` の `api` に出ます
+- API の料金がかかります。`interval_sec` を短くするほど増えます
+
+### 他の PC で動かすとき
+
+- 依存するパッケージ
+  - `raspicat_navigation`：fork の [wadajun8/raspicat_slam_navigation](https://github.com/wadajun8/raspicat_slam_navigation) の `vlm_kidnapping_detect` ブランチ。`sim_nav2_emcl2.launch.py`・`sim_nav2.launch.py`・`real_nav2_emcl2.launch.py`・`amcl_raspciat_nav2.launch.py` は、本家（CIT-Autonomous-Robot-Lab/raspicat_slam_navigation の `ros2`）にはありません
+  - `emcl2`：作者の環境では [ryuichiueda/emcl2_ros2](https://github.com/ryuichiueda/emcl2_ros2) に手を入れたもの（map→odom の計算を変更）を使っています。上流版で同じように動くかは確かめていません
+  - `raspicat_gazebo`（sim のとき）：[rt-net/raspicat_sim](https://github.com/rt-net/raspicat_sim)
+  - `raspicat_description`・nav2・`gazebo_ros` など
+- 取得とビルド：上のリポジトリをワークスペースの `src/` に clone し、`rosdep install --from-paths src -i -y`・`colcon build` をします
+- 名前が違うときに変えるところ
+  - 実機のナビの launch・地図・パラメータ・カメラ：`nav2_launch:=`・`map:=`・`params_file:=`・`video_device:=`
+  - sim の world・URDF・ナビの launch：`data_collection/launch/sim_collection.launch.py` の中で名前を指定しています
+- 実機の前提：raspicat とは ssh でつなぎ、ドライバと LiDAR は raspicat 側で起動しておきます。要るトピックと TF は `/scan`、`odom→base_footprint` です。`camera_server` はカメラをつないだ機械で動かします
+
+### 検知のノードだけ起動する（vlm_detector.launch.py）
+
+sim や実機を別に起動してあるときは、検知の 2 つのノードだけを起動できます。
+
+```bash
+# API の環境変数（上の「API の設定」）を設定した端末で
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-4-5
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py localizer:=amcl     # amcl のとき（全域リセットは /reinitialize_global_localization）
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_time:=false   # 実機で、API に直接
 ```
 
 パラメータの既定値は `config/vlm_detector.yaml` にあります。記録は `~/.ros/vlm_detector/<起動した日時>/` の `judge/`（judgments.jsonl・送った画像・応答）と `recovery/`（belief.jsonl）に残ります。

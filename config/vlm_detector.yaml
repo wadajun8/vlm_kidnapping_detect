@@ -2,6 +2,10 @@
 
 vlm_judge_node:
   ros__parameters:
+    # 送り先：auto（WORKER_URL があれば Worker、なければ ANTHROPIC_API_KEY で Claude の API に直接）/ anthropic / worker
+    #   直接：export ANTHROPIC_API_KEY=<your-key>（pip install anthropic）
+    #   Worker：export WORKER_URL=https://<your-worker>・export APP_ACCESS_TOKEN=<token>
+    api: auto
     # 既定は連続判定の実験 2026_11_12_seq_claude_opus の「カメラなし」と同じ
     model: claude-opus-5-5
     max_tokens: 16000

@@ -1,7 +1,7 @@
 """VLM で誘拐を検知して復帰させる 2 つのノード（vlm_judge_node・kidnap_recovery_node）を起動する
 
 superposition（/vlm_context_image）と emcl2 が動いている前提。パラメータは config/vlm_detector.yaml。
-WORKER_URL・APP_ACCESS_TOKEN を source した端末で起動する。
+API の環境変数を設定した端末で起動する（直接なら ANTHROPIC_API_KEY、Worker なら WORKER_URL・APP_ACCESS_TOKEN）。
 
   ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
   ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
@@ -28,6 +28,7 @@ ARGS = {
     'use_camera': ('false', 'カメラ画像も送るか'),
     'interval_sec': ('5.0', '判定の間隔 [s]'),
     'model': ('claude-opus-5-5', 'モデル名'),
+    'api': ('auto', 'auto / anthropic（Claude の API に直接）/ worker'),
     'out_dir': ('', '記録先（空なら ~/.ros/vlm_detector/<日時>）'),
 }
 
@@ -45,7 +46,8 @@ def launch_nodes(context):
              output='screen', emulate_tty=True,
              parameters=[config, {'use_sim_time': sim, 'out_dir': str(out / 'judge'),
                                   'use_camera': get('use_camera').lower() == 'true',
-                                  'interval_sec': float(get('interval_sec')), 'model': get('model')}]),
+                                  'interval_sec': float(get('interval_sec')), 'model': get('model'),
+                                  'api': get('api')}]),
         Node(package='vlm_kidnapping_detect', executable='kidnap_recovery_node', name='kidnap_recovery_node',
              output='screen', emulate_tty=True,
              parameters=[config, {'use_sim_time': sim, 'out_dir': str(out / 'recovery'),
