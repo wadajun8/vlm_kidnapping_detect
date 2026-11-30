@@ -24,7 +24,7 @@ make help                    # ターゲットと変数の一覧（今の値も�
 
 | ターゲット | すること |
 | --- | --- |
-| `make sim-dry` | sim で判定と確率だけ見る（リセットしない、Gazebo の画面あり） |
+| `make sim-dry` | sim で判定と確率だけ見る（リセットしない） |
 | `make sim` | sim でリセットまで動かす |
 | `make real-dry MAP=…` | 実機で判定と確率だけ見る（リセットしない）。`MAP` は必須 |
 | `make real MAP=…` | 実機でリセットまで動かす。`MAP` は必須 |
@@ -45,6 +45,7 @@ make help                    # ターゲットと変数の一覧（今の値も�
 | `MAP` | 空 | 実機の地図の yaml の絶対パス（`real`・`real-dry` では必須） |
 | `PARAMS` | 空 | 実機の nav2・emcl2 のパラメータの yaml |
 | `CAMERA` | `false` | カメラ画像も VLM に送るか。実機では `true` のときだけ camera_server を起動する |
+| `GUI` | `true` | sim で Gazebo の画面（gzclient）を開くか。要らなければ `GUI=false` |
 | `VIDEO` | 空 | 実機のカメラのデバイス（by-id の名前。`CAMERA=true` のとき使う） |
 | `ARGS` | 空 | その他の launch 引数（例：`ARGS="interval_sec:=2.0"`） |
 
@@ -142,6 +143,11 @@ ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py dry_run:=true g
 - 端末に `[準備] 送り先 anthropic（api=auto）`（Worker なら `worker`）が出る
 - 5 秒おきに `[送信] #…` と `[受信] #… → 判定：正常` が出る
 - `kidnap_recovery_node` が `[更新] … 誘拐の確率 …` を出す
+- rviz の「Kidnap belief plot」に誘拐の確率のグラフが出て、1 秒ごとに動く（赤い横線＝しきい値、オレンジ＝「誘拐状態」の判定、紫の縦線「KIDNAPPED -> RESET」＝誘拐と判断してリセットを始めた時刻）
+- 「誘拐状態」・`読めず` の `[受信]` と `[リセット]` は黄色（WARN）、`[失敗]` は赤（ERROR）で出る
+- `sim_motor_keeper` が `[モーター] 入れた` を 1 回出す（その後も 1 分ごとに `/motor_power` を呼ぶが、状態が変わったときだけ出す）
+
+emcl2 の ALPHA・RESET・「10 10」はターミナルに出しません（`~/.ros/log/emcl2_node_*.log` と `launch.log` に残ります）。emcl2 の WARN 以上の行だけ、`emcl2_log_relay` が出し直します。全部見たいときは `emcl2_quiet:=false`（Makefile なら `ARGS="emcl2_quiet:=false"`）を足します。
 
 リセットまで動かすときは `dry_run:=true` を外します。amcl で試すときは `localizer:=amcl` を足します。
 
@@ -149,7 +155,7 @@ Makefile なら、上の 3 行（`source` 2 つと `ros2 launch`）の代わり�
 
 ```bash
 cd ~/raspicat2/src/vlm_kidnapping_detect
-make sim-dry                 # 判定と確率だけ
+make sim-dry                 # 判定と確率だけ（Gazebo の画面は make sim と同じく出る。要らなければ GUI=false）
 make sim                     # リセットまで
 make sim LOCALIZER=amcl      # amcl で
 make sim-dry CAMERA=true      # カメラ画像も送る
@@ -161,6 +167,33 @@ make sim-dry CAMERA=true      # カメラ画像も送る
 ros2 topic echo /vlm_judgment        # 判定
 ros2 topic echo /kidnap_belief       # 誘拐の確率・段階
 ```
+
+### 1-1. 自分で走らせ、誘拐を起こしてリセットを見る
+
+rviz が開きます（sim・実機とも。開かないときは `ARGS="use_rviz:=false"` を付けていないか見る）。
+
+- 初期位置：「2D Pose Estimate」で置く。起動直後の、自己位置が収束する前の画像も判定に送られるので、最初に合わせておく
+- ゴール：「Nav2 Goal」で置く
+- チェックポイント：左の Navigation 2 パネルで Waypoint モードにし、「Nav2 Goal」で順に置いてから走らせる
+
+誘拐の起こし方（リセットまで動くのは `make sim`。`make sim-dry` は確率が出るだけ）:
+
+| 誘拐 | やり方 |
+| --- | --- |
+| initialpose（推定だけずれる） | 「2D Pose Estimate」で、わざとずれた位置に置く |
+| teleport（体ごと運ばれる） | Gazebo の画面（`make sim` なら開く）でロボットをドラッグする。またはコマンド（下） |
+
+```bash
+# ロボットを Gazebo の座標 (2.0, -2.0) に運ぶ。Gazebo の座標は地図の座標から y が 2 m ずれている（地図 (x, y) = Gazebo (x, y−2)）
+ros2 service call /gazebo/set_entity_state gazebo_msgs/srv/SetEntityState \
+  "{state: {name: raspicat, reference_frame: world, pose: {position: {x: 2.0, y: -2.0}, orientation: {w: 1.0}}}}"
+```
+
+- 今の既定値では、「誘拐状態」が 2 回続けて返るとリセットします。判定は 5 秒おきで応答にも時間がかかるので、誘拐してから 10 秒以上かかります
+- teleport では odom が動かないので、1 回目のリセット（odom の差を足した `/initialpose`）では戻せず、2 回目の全域リセットに頼ることになります
+- 自分で「2D Pose Estimate」して正しい位置に直しても、検知のノードはそれを知りません。判定が「正常」に戻るまで、確率はしばらく高いままです
+
+実機では、ずれた位置に「2D Pose Estimate」するか、持ち上げて別の場所に置くと誘拐になります。
 
 ---
 
@@ -211,6 +244,12 @@ make real-dry MAP=/home/<user>/maps/my_map.yaml \
 ```
 
 - rviz が開くので、ずれていれば「2D Pose Estimate」で初期位置を合わせる
+- 実機ではモーターを自動では入れません。動かす前に、別の端末で 1 回呼びます（ドライバは cmd_vel が来ないとしばらくしてモーターを切るので、切れたらもう一度呼ぶ）
+
+  ```bash
+  ros2 service call /motor_power std_srvs/srv/SetBool '{data: true}'
+  ```
+
 - 起動直後（自己位置が収束する前）の画像も判定に送られます。落ち着くまでは `dry_run:=true` のまま見るのがおすすめです
 - リセットまで動かすときは `dry_run:=true` を外します
 
@@ -218,11 +257,13 @@ make real-dry MAP=/home/<user>/maps/my_map.yaml \
 
 ## 3. 止める・記録を見る
 
-- 止めるときは、各端末で Ctrl-C
+- 止めるときは、各端末で Ctrl-C。止めると、この回の API の合計（トークン数と金額の目安 [USD]）と、確率のグラフを保存した `recovery/belief.png` のパスが出ます
 - 記録は `~/.ros/vlm_detector/<起動した日時>/` に残ります
   - `judge/judgments.jsonl`：判定 1 回ごとの送り先・モデル・判定・トークン数
   - `judge/responses/`：送った画像と応答の全文
   - `recovery/belief.jsonl`：誘拐の確率とリセットの内容
+  - `recovery/belief.png`：誘拐の確率のグラフ（止めたとき）
+  - `judge/usage_total.json`：API の合計と金額の目安（止めたとき）
 - 記録先を変えるときは `out_dir:=<ディレクトリ>`
 
 ---
@@ -239,4 +280,6 @@ make real-dry MAP=/home/<user>/maps/my_map.yaml \
 | 判定が `読めず` ばかり | `judge/responses/` の応答の全文を見る（断られた・形式が違うなど） |
 | 実機でナビが起動しきらない | `nav2_launch` と `localizer` が合っているか、`/scan`・`odom→base_footprint` が来ているか |
 | カメラが `接続できません` | `video_device` が映像用（`...-video-index0`）か、カメラをつないだ機械で `camera_server` が動いているか。カメラ画像を送らないなら `CAMERA=false`（`use_camera:=false`）で camera_server は起動しない |
+| sim で Nav2 Goal を置いても動かない | `sim_motor_keeper` が `[モーター] 入れた` を出しているか（`motor_keeper:=false` にしていないか） |
+| emcl2 のログが全部ターミナルに出る／何も出ない | `emcl2_quiet` の値。ファイルは `~/.ros/log/emcl2_node_*.log`（`emcl2_log_relay` の `[開始] … を読む` に出る） |
 | amcl なのにリセットが効かない | `localizer:=amcl` を付けたか（全域リセットの service 名が変わる） |

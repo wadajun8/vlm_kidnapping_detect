@@ -23,6 +23,10 @@ vlm_judge_node:
     map_frame: map
     odom_frame: odom
     base_frame: base_footprint
+    # Ctrl+C で止めたときに出す金額の目安 [USD / 100 万トークン]。claude-opus-5-5 の価格。model を変えたらここも変える
+    # （思考のトークンは出力に含まれる。キャッシュのトークンは金額に入れない）
+    price_input_per_mtok: 4.0
+    price_output_per_mtok: 20.0
 
 kidnap_recovery_node:
   ros__parameters:
@@ -43,6 +47,11 @@ kidnap_recovery_node:
     hold_sec: 10.0                # リセットの後に待つ長さ（仮）
     stage_reset_sec: 30.0         # 「正常」がこれだけ続いたら段階 0 に戻す（仮）
     dry_run: false
+    # 確率のグラフ（/kidnap_belief_plot。RViz の Image 表示で見る。止めたときは recovery/belief.png）
+    plot_period_sec: 1.0          # 描き直す間隔
+    plot_window_sec: 300.0        # 横軸に出す長さ（0 なら起動からすべて）
+    plot_width: 800
+    plot_height: 400
     global_localization_service: /global_localization   # amcl は /reinitialize_global_localization（launch の localizer:=amcl）
     map_frame: map
     odom_frame: odom

@@ -43,6 +43,7 @@ from vlm_kidnapping_detect.msg import KidnapBelief, VlmJudgment  # noqa: E402
 from worker_client import VERDICTS, make_client, parse_verdict  # noqa: E402
 
 JUDGMENT_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
+USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
 
 
 def yaw_of(q):
@@ -75,6 +76,9 @@ class VlmJudgeNode(Node):
         self.odom_frame = p('odom_frame', 'odom').value
         self.base_frame = p('base_frame', 'base_footprint').value
         out_dir = p('out_dir', '').value or default_out_dir('judge')
+        # 止めたときに出す金額の目安 [USD / 100 万トークン]（既定は claude-opus-5-5。model を変えたらここも変える）
+        self.price_in = p('price_input_per_mtok', 4.0).value
+        self.price_out = p('price_output_per_mtok', 20.0).value
 
         if not prompt_file:
             name = 'v2_overlay_camera.md' if self.use_camera else 'v2_overlay.md'
@@ -102,6 +106,8 @@ class VlmJudgeNode(Node):
         self.holding = False
         self.in_flight = 0
         self.next_id = 0
+        self.usage_total = {'sent': 0, 'responses': 0, 'failed': 0, 'input_tokens': 0, 'output_tokens': 0,
+                            'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
 
         self.tf_buffer = Buffer(cache_time=Duration(seconds=30))
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -112,12 +118,12 @@ class VlmJudgeNode(Node):
         self.create_subscription(KidnapBelief, '/kidnap_belief', self._on_belief, 10)
         self.create_timer(self.interval_sec, self._tick, callback_group=MutuallyExclusiveCallbackGroup())
 
-        print(f'[準備] 送り先 {self.client.name}（api={api}）', flush=True)
-        print(f'[準備] モデル {self.model}・送る設定 {json.dumps(self.extra_body, ensure_ascii=False)}', flush=True)
-        print(f'[準備] プロンプト {self.prompt_path}（sha256 {self.prompt_sha[:12]}…）・'
-              f'画像 {"重畳画像＋カメラ画像" if self.use_camera else "重畳画像のみ"}・'
-              f'{self.interval_sec:g} 秒おき・同時に待つ応答は最大 {self.max_in_flight}', flush=True)
-        print(f'[準備] 記録先 {self.out}', flush=True)
+        self.get_logger().info(f'[準備] 送り先 {self.client.name}（api={api}）')
+        self.get_logger().info(f'[準備] モデル {self.model}・送る設定 {json.dumps(self.extra_body, ensure_ascii=False)}')
+        self.get_logger().info(f'[準備] プロンプト {self.prompt_path}（sha256 {self.prompt_sha[:12]}…）・'
+                               f'画像 {"重畳画像＋カメラ画像" if self.use_camera else "重畳画像のみ"}・'
+                               f'{self.interval_sec:g} 秒おき・同時に待つ応答は最大 {self.max_in_flight}')
+        self.get_logger().info(f'[準備] 記録先 {self.out}')
 
     # ---------------------------------------------------------------- 受信
     def _on_overlay(self, msg):
@@ -131,8 +137,7 @@ class VlmJudgeNode(Node):
 
     def _on_belief(self, msg):
         if msg.holding != self.holding:
-            print(f'[待機] {"リセット後なので画像を送るのを止める" if msg.holding else "待ち終わったので再開する"}',
-                  flush=True)
+            self.get_logger().info(f'[待機] {"リセット後なので画像を送るのを止める" if msg.holding else "待ち終わったので再開する"}')
         self.holding = msg.holding
 
     def _lookup(self, target, stamp):
@@ -152,14 +157,14 @@ class VlmJudgeNode(Node):
             overlay = self.latest_overlay
             in_flight = self.in_flight
         if overlay is None:
-            print('[待機] 重畳画像がまだ届いていない', flush=True)
+            self.get_logger().info('[待機] 重畳画像がまだ届いていない')
             return
         stamp = Time.from_msg(overlay.header.stamp)
         if self.last_sent_stamp is not None and stamp <= self.last_sent_stamp:
-            print('[待機] 前に送った後の新しい重畳画像がない', flush=True)
+            self.get_logger().info('[待機] 前に送った後の新しい重畳画像がない')
             return
         if in_flight >= self.max_in_flight:
-            print(f'[待機] 応答待ちが {in_flight} 件あるので、この回は送らない', flush=True)
+            self.get_logger().info(f'[待機] 応答待ちが {in_flight} 件あるので、この回は送らない')
             return
         self.last_sent_stamp = stamp
         map_pose = self._lookup(self.map_frame, stamp)
@@ -172,6 +177,7 @@ class VlmJudgeNode(Node):
         self.next_id += 1
         with self.lock:
             self.in_flight += 1
+            self.usage_total['sent'] += 1
         self.pub.publish(j)
         self.pool.submit(self._judge, j, overlay)
 
@@ -218,8 +224,8 @@ class VlmJudgeNode(Node):
                 desc.append(f'{kind} {img.shape[1]}×{img.shape[0]} PNG {len(png) / 1e3:.0f} KB')
             content.append({'type': 'text', 'text': self.prompt})
             body = {'model': self.model, **self.extra_body, 'messages': [{'role': 'user', 'content': content}]}
-            print(f'[送信] #{j.id} 画像の時刻 {t_img:.1f} → {" ＋ ".join(desc)} ＋ プロンプト {self.prompt_path.name}'
-                  f'（{self.model}）', flush=True)
+            self.get_logger().info(f'[送信] #{j.id} 画像の時刻 {t_img:.1f} → {" ＋ ".join(desc)} ＋ '
+                                   f'プロンプト {self.prompt_path.name}（{self.model}）')
             res = self.client.call(body)
             text = ''.join(b.get('text', '') for b in res.get('content', []) if b.get('type') == 'text')
             verdict = parse_verdict(text)
@@ -227,14 +233,26 @@ class VlmJudgeNode(Node):
             j.label = VERDICTS.get(verdict, 'none')
             (self.out / 'responses' / f'{stem}.md').write_text(text)
             u = res.get('usage') or {}
+            with self.lock:
+                self.usage_total['responses'] += 1
+                for k in USAGE_KEYS:
+                    self.usage_total[k] += u.get(k) or 0
             rec.update(response_model=res.get('model'), stop_reason=res.get('stop_reason'), usage=u,
                        verdict=verdict, response=f'{stem}.md')
-            print(f'[受信] #{j.id} 画像の時刻 {t_img:.1f} → 判定：{verdict or "読めず"}'
-                  f'（{time.monotonic() - t0:.1f} 秒、入力 {u.get("input_tokens")}・'
-                  f'出力 {u.get("output_tokens")} トークン）', flush=True)
+            line = (f'[受信] #{j.id} 画像の時刻 {t_img:.1f} → 判定：{verdict or "読めず"}'
+                    f'（{time.monotonic() - t0:.1f} 秒、入力 {u.get("input_tokens")}・'
+                    f'出力 {u.get("output_tokens")} トークン）')
+            # 「誘拐状態」と読めなかった回は WARN（端末で黄色になる）、「正常」は INFO。
+            # rclpy は同じ行から違う強さで出すと ValueError になるので、行を分ける
+            if j.label == 'normal':
+                self.get_logger().info(line)
+            else:
+                self.get_logger().warn(line)
         except Exception as e:  # noqa: BLE001  失敗しても none で出して先へ進む
             rec['error'] = str(e)[:300]
-            print(f'[失敗] #{j.id} {str(e)[:200]}', flush=True)
+            with self.lock:
+                self.usage_total['failed'] += 1
+            self.get_logger().error(f'[失敗] #{j.id} {str(e)[:200]}')
         j.latency_sec = time.monotonic() - t0
         j.status = 'done'
         rec.update(latency_sec=round(j.latency_sec, 2), label=j.label)
@@ -243,6 +261,32 @@ class VlmJudgeNode(Node):
             self.log_file.write(json.dumps(rec, ensure_ascii=False) + '\n')
             self.log_file.flush()
         self.pub.publish(j)
+
+    # ---------------------------------------------------------------- 止めたとき
+    def usage_report(self) -> str:
+        """この回の API の合計と金額の目安を文字にし、usage_total.json に残す。"""
+        with self.lock:
+            total = dict(self.usage_total)
+            pending = self.in_flight
+        lines, cost = usage_lines(total, pending, self.price_in, self.price_out, self.model)
+        (self.out / 'usage_total.json').write_text(json.dumps(
+            {**total, 'pending_at_stop': pending, 'model': self.model,
+             'price_input_per_mtok': self.price_in, 'price_output_per_mtok': self.price_out,
+             'cost_usd': round(cost, 4)}, ensure_ascii=False, indent=2) + '\n')
+        return '\n'.join(lines)
+
+
+def usage_lines(total: dict, pending: int, price_in: float, price_out: float, model: str):
+    """API の合計を出す行と、金額の目安 [USD] を返す（キャッシュのトークンは金額に入れない）。"""
+    cost = (total['input_tokens'] * price_in + total['output_tokens'] * price_out) / 1e6
+    lines = [f'[API の合計] 判定 {total["sent"]} 回（応答 {total["responses"]}・失敗 {total["failed"]}・'
+             f'止めたときに待っていた {pending} 件は含まない）',
+             f'  入力 {total["input_tokens"]:,} トークン・出力 {total["output_tokens"]:,} トークン']
+    cache = (total['cache_read_input_tokens'], total['cache_creation_input_tokens'])
+    if any(cache):
+        lines.append(f'  キャッシュ 読み {cache[0]:,}・書き {cache[1]:,} トークン（金額には入れていない）')
+    lines.append(f'  約 ${cost:.2f}（入力 ${price_in:g}/100 万・出力 ${price_out:g}/100 万 で計算。{model}）')
+    return lines, cost
 
 
 def main():
@@ -255,6 +299,7 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        print(node.usage_report(), flush=True)
         node.pool.shutdown(wait=False, cancel_futures=True)
         node.destroy_node()
         if rclpy.ok():

@@ -10,6 +10,7 @@ Gazebo(iscas_museum) + nav2(amcl または emcl2) + superposition を起動す�
 
 使い方:
   ros2 launch vlm_kidnapping_detect sim_collection.launch.py localizer:=emcl2
+  ros2 launch vlm_kidnapping_detect sim_collection.launch.py emcl2_quiet:=true  # emcl2 のログを画面に出さない
 """
 
 import os
@@ -121,9 +122,13 @@ def launch_setup(context):
             os.path.join(raspicat_gazebo_launch, 'raspicat_simulation.launch.py')),
         launch_arguments={'rviz': 'false'}.items())
 
+    nav2_args = {'use_sim_time': 'True', 'use_rviz': 'false'}
+    if localizer == 'emcl2':
+        # 既定（false）は今までどおり。bringup からだけ true にして、emcl2 のログをターミナルに出さない
+        nav2_args['emcl2_quiet'] = LaunchConfiguration('emcl2_quiet').perform(context)
     nav2 = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(navigation_launch, spec['nav2_launch'])),
-        launch_arguments={'use_sim_time': 'True', 'use_rviz': 'false'}.items())
+        launch_arguments=nav2_args.items())
 
     superposition = Node(
         package='vlm_kidnapping_detect',
@@ -146,5 +151,8 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription([
         DeclareLaunchArgument(
             'localizer', default_value='emcl2', description='amcl または emcl2'),
+        DeclareLaunchArgument(
+            'emcl2_quiet', default_value='false',
+            description='emcl2 のとき、true なら emcl2 のログをターミナルに出さない（ファイルと /rosout には残る）'),
         OpaqueFunction(function=launch_setup),
     ])

@@ -15,7 +15,9 @@ VLMを用いて誘拐ロボット問題を検知するROS2パッケージ。
 | `superposition` | `superposition` / `superposition_node` | 地図・パーティクル・LiDARを重畳した画像を配信し、保存サービスを提供 |
 | `camera_server` | `camera_publisher` / `camera_server_node` | USBカメラの画像を `/camera/color/image_raw` へ配信 |
 | `vlm_judge_node` | `vlm_judge_node` | 重畳画像を一定の間隔で Claude に送り、「正常／誘拐状態」を `/vlm_judgment` へ配信 |
-| `kidnap_recovery_node` | `kidnap_recovery_node` | 判定から誘拐の確率を更新し、しきい値を超えたら `/initialpose`・`/global_localization` でリセット |
+| `kidnap_recovery_node` | `kidnap_recovery_node` | 判定から誘拐の確率を更新し、しきい値を超えたら `/initialpose`・`/global_localization` でリセット。確率のグラフを `/kidnap_belief_plot`（Image）に出す |
+| `emcl2_log_relay` | `emcl2_log_relay` | emcl2 のログファイルから WARN 以上の行だけをターミナルに出し直す（bringup で `emcl2_quiet:=true` のとき） |
+| `sim_motor_keeper` | `sim_motor_keeper` | sim で 1 分ごとに `/motor_power`（`data: true`）を呼び、モーターを入れておく（bringup の sim のとき） |
 
 ## クイックスタート
 
@@ -304,7 +306,9 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
 | `robot` | `sim` | `sim` か `real` |
 | `localizer` | `emcl2` | `emcl2` か `amcl`。検知のノードにも渡り、全域リセットの service が変わる |
 | `gui` | `false` | sim のとき Gazebo の画面（gzclient）も開く |
-| `use_rviz` | `true` | real のとき rviz を開く |
+| `use_rviz` | `true` | rviz を開く（sim・real とも。設定は `config/rviz/vlm_detector.rviz`＝`nav2.rviz` に誘拐の確率のグラフを足したもの）。2D Pose Estimate で初期位置、Nav2 Goal でゴール、Navigation 2 パネルの Waypoint モードでチェックポイントを置ける |
+| `emcl2_quiet` | `true` | emcl2 のとき、emcl2 のログ（ALPHA・RESET・「10 10」など）をターミナルに出さず、`emcl2_log_relay` がログファイルから WARN 以上の行だけを出し直す。`false` なら今までどおり全部出す（下の「emcl2 のログ」） |
+| `motor_keeper` | `true` | sim のとき、`sim_motor_keeper` が 1 分ごとに `/motor_power`（`data: true`）を呼ぶ。sim のドライバは cmd_vel が 60 秒来ないとモーターを切るため。実機では起動しない |
 | `nav2_launch` | 空 | real だけ。`raspicat_navigation/launch/` の中のファイル名。空なら emcl2 は `real_nav2_emcl2.launch.py`、amcl は `amcl_raspciat_nav2.launch.py`（綴りは実際のファイル名のまま） |
 | `map` | 空 | real だけ・**必須**。地図の yaml の絶対パス |
 | `params_file` | 空 | real だけ。nav2・emcl2 のパラメータの yaml。空ならナビの launch の既定（`emcl2_nav2.param.yaml`。初期位置・パーティクル数は津田沼向けなので、自分の場所のものを渡す） |
@@ -315,6 +319,31 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
 | `model` | `claude-opus-5-5` | モデル名 |
 | `api` | `auto` | `auto` / `anthropic`（Claude の API に直接）/ `worker`。下の「API の設定」 |
 | `out_dir` | 空 | 検知ノードの記録先。空なら `~/.ros/vlm_detector/<起動した日時>/` |
+
+#### 誘拐の確率のグラフと、止めたときに出るもの
+
+- rviz の「Kidnap belief plot」に、誘拐の確率のグラフが 1 秒ごとに描き直されて出ます（`kidnap_recovery_node` の `/kidnap_belief_plot`。横軸は直近 300 秒、`plot_window_sec` で変える）
+  - 点：VLM の判定（オレンジ＝誘拐状態、緑＝正常）。線：判定ごとに更新した誘拐の確率
+  - 赤い横線：しきい値
+  - 紫の太い縦線と「KIDNAPPED -> RESET (initialpose / global_localization / dry run)」：しきい値を超えて誘拐と判断し、リセットを始めた時刻。その後の薄い紫の帯はリセット後の待ち（hold_sec）
+- Ctrl+C で止めると、次が出ます
+  - `vlm_judge_node`：この回の API の合計（判定の回数、入力・出力のトークン数、金額の目安 [USD]）。`judge/usage_total.json` にも残す。金額は `config/vlm_detector.yaml` の `price_input_per_mtok`・`price_output_per_mtok`（既定は claude-opus-5-5 の $4・$20 / 100 万トークン）で計算。model を変えたら直す。止めたときに応答を待っていた分は入らない
+  - `kidnap_recovery_node`：起動からすべての確率のグラフを `recovery/belief.png` に保存し、そのパスを出す
+
+#### emcl2 のログ
+
+`emcl2_quiet:=true`（既定）のとき、emcl2 のログは次のように扱います（emcl2 の中身は変えず、`raspicat_navigation` の `sim_nav2_emcl2.launch.py`・`real_nav2_emcl2.launch.py` の `emcl2_quiet` 引数で切り替えます。その launch の既定は `false`）。
+
+| ログ | 行き先 |
+| --- | --- |
+| ROS のログ（INFO 以上すべて） | `~/.ros/log/emcl2_node_<pid>_<時刻>.log` と `/rosout`。ターミナルには出さない（`--disable-stdout-logs`） |
+| そのうち WARN・ERROR・FATAL の行 | `emcl2_log_relay` がログファイルを読んで、ターミナルに出し直す |
+| std::cout の出力（「10 10」など） | `~/.ros/log/<launch の日時>/launch.log` |
+| stderr（落ちたときの出力など） | ターミナル |
+
+- ログの置き場所は `ROS_LOG_DIR`、なければ `ROS_HOME/log`、なければ `~/.ros/log` です
+- emcl2 の NO PARTICLE・RESAMPLING FAILED は `emcl2_node` というロガーで出ていて、Humble では `/rosout` に流れません。ファイルには残ります
+- 実機で `nav2_launch:=` に `emcl2_quiet` を持たない launch を渡すと、emcl2 はそのままターミナルに出し、WARN 以上は `emcl2_log_relay` からも出て重なります。そのときは `emcl2_quiet:=false` にしてください
 
 sim で real だけの引数（`nav2_launch`・`map`・`params_file`・`video_device`）を渡すと、無視したことを表示して起動します。一覧は `ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py --show-args` でも見られます。
 

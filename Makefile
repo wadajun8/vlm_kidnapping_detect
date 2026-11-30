@@ -1,7 +1,8 @@
 # VLM で誘拐を検知・復帰させる一式を、sim／実機で起動するためのコマンド集
 #
 #   make help                 … ターゲットと変数の一覧
-#   make sim-dry              … sim で判定と確率だけ見る（リセットしない、Gazebo の画面あり）
+#   make sim                  … sim でリセットまで動かす（Gazebo の画面あり。要らなければ GUI=false）
+#   make sim-dry              … sim で判定と確率だけ見る（リセットしない）
 #   make real-dry MAP=/abs/path/map.yaml PARAMS=/abs/path/params.yaml
 #   make sim-dry CAMERA=true  … カメラ画像も送る
 #
@@ -26,6 +27,8 @@ CAMERA ?= false
 MAP ?=
 PARAMS ?=
 VIDEO ?=
+# sim で Gazebo の画面（gzclient）を開くか（true / false）
+GUI ?= true
 # 追加の launch 引数
 ARGS ?=
 
@@ -54,7 +57,7 @@ help: ## ターゲットと変数の一覧
 	@echo
 	@echo "変数（今の値）:"
 	@echo "  WS=$(WS)"
-	@echo "  API_ENV=$(API_ENV)  LOCALIZER=$(LOCALIZER)  API=$(API)  CAMERA=$(CAMERA)"
+	@echo "  API_ENV=$(API_ENV)  LOCALIZER=$(LOCALIZER)  API=$(API)  CAMERA=$(CAMERA)  GUI=$(GUI)"
 	@echo "  MAP=$(MAP)  PARAMS=$(PARAMS)  VIDEO=$(VIDEO)  ARGS=$(ARGS)"
 
 build: ## このパッケージと raspicat_navigation をビルドする
@@ -62,13 +65,13 @@ build: ## このパッケージと raspicat_navigation をビルドする
 	colcon build --symlink-install --packages-select vlm_kidnapping_detect raspicat_navigation
 
 test: ## 単体テスト（API には送らない）
-	python3 -m pytest -q test/test_belief.py test/test_worker_client.py
+	python3 -m pytest -q test/test_belief.py test/test_belief_plot.py test/test_worker_client.py
 
-sim: ## sim：リセットまで動かす
-	$(with_env) $(LAUNCH) robot:=sim $(COMMON)
+sim: ## sim：リセットまで動かす（Gazebo の画面は GUI=true が既定）
+	$(with_env) $(LAUNCH) robot:=sim gui:=$(GUI) $(COMMON)
 
-sim-dry: ## sim：判定と確率だけ（リセットしない、Gazebo の画面あり）
-	$(with_env) $(LAUNCH) robot:=sim dry_run:=true gui:=true $(COMMON)
+sim-dry: ## sim：判定と確率だけ（リセットしない）
+	$(with_env) $(LAUNCH) robot:=sim dry_run:=true gui:=$(GUI) $(COMMON)
 
 real: check-map ## 実機：リセットまで動かす（MAP 必須。ドライバ・LiDAR は raspicat 側で起動しておく）
 	$(with_env) $(LAUNCH) $(REAL_ARGS) $(COMMON)

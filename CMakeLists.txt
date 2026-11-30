@@ -29,6 +29,8 @@ set(NODES
   "record_environment:data_collection/record_environment.py"
   "vlm_judge_node:vlm_kidnapping_detect/detector/vlm_judge_node.py"
   "kidnap_recovery_node:vlm_kidnapping_detect/detector/kidnap_recovery_node.py"
+  "emcl2_log_relay:vlm_kidnapping_detect/bringup/emcl2_log_relay.py"
+  "sim_motor_keeper:vlm_kidnapping_detect/bringup/sim_motor_keeper.py"
 )
 foreach(node IN LISTS NODES)
   string(REPLACE ":" ";" node "${node}")
@@ -43,6 +45,7 @@ endforeach()
 # ノードが import するモジュール（ノードと同じ lib/<pkg> に置く）
 install(FILES
   vlm_kidnapping_detect/detector/belief.py
+  vlm_kidnapping_detect/detector/belief_plot.py
   vlm_kidnapping_detect/detector/worker_client.py
   DESTINATION lib/${PROJECT_NAME}
 )

@@ -5,6 +5,9 @@
                 （use_camera:=true なら camera_server も）
                 （ドライバ・LiDAR は ssh 先の raspicat で別に起動しておく）
   どちらも最後に vlm_detector.launch.py（vlm_judge_node・kidnap_recovery_node）を呼ぶ。
+  sim では sim_motor_keeper（1 分ごとに /motor_power）も起動する（motor_keeper:=false で止める）。
+  emcl2 のときは、emcl2 のログをターミナルに出さず（emcl2_quiet:=true が既定）、
+  emcl2_log_relay がログファイルから WARN 以上だけを出し直す。
 
 API の設定：直接なら `export ANTHROPIC_API_KEY=<your-key>`、Worker なら WORKER_URL・APP_ACCESS_TOKEN を
 設定した端末で起動する（どちらもなければ vlm_judge_node が止まる）。
@@ -50,7 +53,10 @@ ARGS: dict[str, tuple[str, str]] = {
     'robot': ('sim', 'sim または real'),
     'localizer': ('emcl2', 'emcl2 または amcl（検知の launch にも渡す。全域リセットの service が変わる）'),
     'gui': ('false', 'sim のとき Gazebo の画面（gzclient）も開く'),
-    'use_rviz': ('true', 'real のとき rviz を開く'),
+    'use_rviz': ('true', 'rviz を開く（2D Pose Estimate・Nav2 Goal・ウェイポイント・誘拐の確率のグラフ）'),
+    'emcl2_quiet': ('true', 'emcl2 のとき、emcl2 のログをターミナルに出さず、WARN 以上だけを emcl2_log_relay で出し直す'
+                    '（false なら今までどおり全部出す。ファイルにはどちらでも残る）'),
+    'motor_keeper': ('true', 'sim のとき、1 分ごとに /motor_power を呼ぶ（ドライバは cmd_vel が 60 秒来ないとモーターを切る）'),
     'nav2_launch': ('', 'real だけ。raspicat_navigation/launch/ のファイル名（空なら localizer で決まる既定）'),
     'map': ('', 'real だけ・必須。地図の yaml の絶対パス'),
     'params_file': ('', 'real だけ。nav2・emcl2 のパラメータの yaml（空ならナビの launch の既定）'),
@@ -78,10 +84,25 @@ def _config(name: str) -> PathJoinSubstitution:
 
 
 def _sim(get) -> list:
-    actions = [_include(PACKAGE, 'sim_collection.launch.py', {'localizer': get('localizer')})]
+    actions = [_include(PACKAGE, 'sim_collection.launch.py',
+                        {'localizer': get('localizer'), 'emcl2_quiet': get('emcl2_quiet')})]
+    if get('motor_keeper').lower() == 'true':
+        actions.append(Node(package=PACKAGE, executable='sim_motor_keeper',
+                            name='sim_motor_keeper', output='screen', emulate_tty=True))
     if get('gui').lower() == 'true':
         actions.append(_include('gazebo_ros', 'gzclient.launch.py', {}))
+    # sim_collection.launch.py はデータ収集用に rviz を切っているので、ここで開く
+    actions += _rviz(get, use_sim_time=True)
     return actions
+
+
+def _rviz(get, use_sim_time: bool) -> list:
+    """rviz を開く。設定は nav2.rviz に誘拐の確率のグラフ（/kidnap_belief_plot）を足した config/rviz/vlm_detector.rviz。"""
+    if get('use_rviz').lower() != 'true':
+        return []
+    return [Node(package='rviz2', executable='rviz2', name='rviz2', output='log',
+                 arguments=['-d', _config('rviz/vlm_detector.rviz')],
+                 parameters=[{'use_sim_time': use_sim_time}])]
 
 
 def _real(get) -> list:
@@ -93,12 +114,15 @@ def _real(get) -> list:
         LogInfo(msg=f'[bringup] 実機：{NAV_PACKAGE}/{nav2_launch}・地図 {get("map")}'),
         _include(NAV_PACKAGE, nav2_launch, {
             'use_sim_time': 'False', 'map': get('map'), 'params_file': get('params_file'),
-            'use_rviz': get('use_rviz'),
+            # rviz はナビの launch では開かず、下でグラフを足した設定で開く
+            'use_rviz': 'false',
+            'emcl2_quiet': get('emcl2_quiet') if localizer == 'emcl2' else '',
         }),
         Node(package=PACKAGE, executable='superposition', name='superposition_node',
              output='screen',
              parameters=[_config('superposition.yaml'), PARTICLES[localizer]]),
     ]
+    actions += _rviz(get, use_sim_time=False)
     # カメラ画像を送らないときは camera_server も起動しない（カメラがつながっていなくてもよい）
     if get('use_camera').lower() == 'true':
         camera_params: list = [_config('camera_server.yaml')]
@@ -128,6 +152,12 @@ def _setup(context: LaunchContext) -> list:
         actions += _sim(get)
     else:
         actions += _real(get)
+
+    # emcl2 のログを静かにしたときは、ファイルから WARN 以上だけを出し直す
+    # （real で nav2_launch に emcl2_quiet を持たない launch を渡したときは、emcl2 がそのまま出すので重なる）
+    if localizer == 'emcl2' and get('emcl2_quiet').lower() == 'true':
+        actions.append(Node(package=PACKAGE, executable='emcl2_log_relay', name='emcl2_log_relay',
+                            output='screen', emulate_tty=True))
 
     detector = {k: get(k) for k in DETECTOR_ARGS}
     detector |= {'localizer': localizer, 'use_sim_time': 'true' if robot == 'sim' else 'false'}
