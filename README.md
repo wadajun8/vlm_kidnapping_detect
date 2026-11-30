@@ -202,52 +202,55 @@ emcl2 は改造せず、2 つのノードを足すだけで動きます。superp
 
 ### 全体のつながり（トピック・サービス）
 
-```
- ┌──────────── ロボット / シミュレータ ────────────┐
- │  /scan ──────────┬──────────────▶ emcl2           │
- │  /odom（TF odom→base_footprint）─▶  │             │
- │  /map ───────────┤                  │ /particlecloud
- │  /camera/color/image_raw            │ TF map→odom  │
- └──────────────────┼──────────────────┼─────────────┘
-                    ▼                  ▼
-            ┌─────────────────────────────────┐
-            │ superposition_node               │ sub: /map, /scan, /particlecloud,
-            │ 地図＋パーティクル＋LiDAR の重畳 │      /camera/color/image_raw
-            └───────────────┬─────────────────┘
-                            │ pub: /vlm_context_image
-                            ▼
- ┌─────────────────────────────────────┐  HTTPS   ┌──────────────────┐
- │ vlm_judge_node                      │ ───────▶ │ Claude（Worker） │
- │ interval_sec ごとに画像を送る       │ ◀─────── │ 「判定：正常 /   │
- │ 送った瞬間に TF から位置を控える    │          │   誘拐状態」     │
- │  map→base_footprint（推定位置）     │          └──────────────────┘
- │  odom→base_footprint（オドメトリ）  │
- └──────────────┬──────────────────────┘
-                │ pub: /vlm_judgment（VlmJudgment：sent → done）
-                ▼                          ▲ sub: /kidnap_belief
- ┌─────────────────────────────────────┐   │ （holding の間は送らない）
- │ kidnap_recovery_node                │───┘
- │ 誘拐の確率を更新し、しきい値を      │ pub: /kidnap_belief（KidnapBelief）
- │ 超えたらリセットする                │
- └──────┬───────────────────┬──────────┘
-        │ pub: /initialpose │ call: /global_localization（std_srvs/Empty）
-        ▼                   ▼
-      emcl2 のパーティクルを置き直す
+```mermaid
+flowchart TB
+  subgraph robot["ロボット / シミュレータ"]
+    scan["/scan"]
+    odom["/odom（TF odom→base_footprint）"]
+    map["/map"]
+    cam["/camera/color/image_raw"]
+    emcl2["emcl2"]
+  end
+  scan --> emcl2
+  odom --> emcl2
+  map --> emcl2
+  sp["superposition_node<br/>地図＋パーティクル＋LiDAR の重畳"]
+  scan --> sp
+  map --> sp
+  cam --> sp
+  emcl2 -- "/particlecloud" --> sp
+  sp -- "/vlm_context_image" --> judge
+  judge["vlm_judge_node<br/>interval_sec ごとに画像を送る<br/>送った瞬間に TF から位置を控える<br/>map→base_footprint（推定位置）<br/>odom→base_footprint（オドメトリ）"]
+  claude["Claude（API に直接 / Worker 経由）"]
+  judge -- "HTTPS" --> claude
+  claude -- "「判定：正常 / 誘拐状態」" --> judge
+  rec["kidnap_recovery_node<br/>誘拐の確率を更新し、<br/>しきい値を超えたらリセットする"]
+  judge -- "/vlm_judgment（VlmJudgment：sent → done）" --> rec
+  rec -- "/kidnap_belief（KidnapBelief）<br/>holding の間は送らない" --> judge
+  rec -- "/initialpose" --> emcl2
+  rec -- "/global_localization（std_srvs/Empty）" --> emcl2
 ```
 
 ### 判定は返った順に使う
 
 応答の時間はばらつく（数秒〜100 秒）ので、待たずに返った順に使います。すでに使った判定より前の時刻の画像の判定が後から返ったら、記録だけして使いません。
 
+```mermaid
+sequenceDiagram
+  participant J as vlm_judge_node
+  participant C as Claude
+  participant R as kidnap_recovery_node
+  J->>C: #0（画像の時刻 0 s）
+  J->>C: #1（5 s）
+  J->>C: #2（10 s）
+  C-->>R: ① #1 が返る → 使う
+  J->>C: #3（15 s）
+  C-->>R: ② #2 が返る → 使う
+  C-->>R: #0 が返る → #2 より古いので使わない
+  C-->>R: ③ #3 が返る → 使う
 ```
-画像の時刻 →   0s    5s    10s   15s
-送る           #0    #1    #2    #3
-               │     │     │     │
-返る順        ─┼─────┼──▶ ① #1 を使う
-               │     └────────▶ ② #2 を使う
-               └────────────────────▶ #0 は #2 より古い → 使わない
-                                 └──▶ ③ #3 を使う
-```
+
+（応答は vlm_judge_node が受け取り、`/vlm_judgment` で kidnap_recovery_node に渡す）
 
 ### 誘拐の確率（予測 → 更新）
 
@@ -270,21 +273,18 @@ emcl2 は改造せず、2 つのノードを足すだけで動きます。superp
 
 ### リセットの段階
 
-```
-     しきい値を超えた
-            │
-   段階 0 ──┼──▶ 戻す先 = 最後に「正常」と答えた画像の推定位置 ⊕ そこから今までの odom の差
-            │         │
-            │         ▼
-            │    /initialpose ──▶ 段階 1 ──▶ hold_sec 待つ
-            │                                    │
-            │      また超えた ◀───────────────────┘
-            │         │
-            │         ▼
-            │    /global_localization ──▶ 段階 2 ──▶ hold_sec 待つ（また超えたら繰り返す）
-            │
-   「正常」が stage_reset_sec 続いたら段階 0 に戻る
-   戻す先がない・odom が引けないときは、段階 0 からいきなり /global_localization
+```mermaid
+flowchart TD
+  over["しきい値を超えた"] --> s0{"今の段階は？"}
+  s0 -- "段階 0" --> anchor["戻す先 = 最後に「正常」と答えた画像の推定位置<br/>⊕ そこから今までの odom の差"]
+  anchor -- "戻す先がある" --> ip["/initialpose を送る → 段階 1"]
+  anchor -- "戻す先がない・odom が引けない" --> gl
+  s0 -- "段階 1・2" --> gl["/global_localization を呼ぶ → 段階 2"]
+  ip --> hold["hold_sec 待つ"]
+  gl --> hold
+  hold --> watch["監視を続ける"]
+  watch -- "また超えた" --> over
+  watch -- "「正常」が stage_reset_sec 続いた" --> back["段階 0 に戻る"]
 ```
 
 - 体ごと運ばれる誘拐（ぶつかる・持ち上げられるなど）は odom に出ないので、段階 1 では戻せず、段階 2 に頼ることになる
@@ -295,7 +295,7 @@ emcl2 は改造せず、2 つのノードを足すだけで動きます。superp
 sim か実機の一式と、検知の 2 つのノードを 1 回で起動します。手順を順番に追うときは [docs/launch_guide.md](docs/launch_guide.md) を見てください。
 
 - `robot:=sim`：`sim_collection.launch.py`（Gazebo＋nav2＋superposition）。地図は iscas_museum に固定です（Gazebo の world とロボットを置く位置が、この地図と組みになっているため）
-- `robot:=real`：`raspicat_navigation` のナビの launch ＋ superposition ＋ camera_server。raspicat とは ssh でつなぐ前提で、ドライバと LiDAR は raspicat 側で別に起動しておきます
+- `robot:=real`：`raspicat_navigation` のナビの launch ＋ superposition（`use_camera:=true` なら camera_server も）。raspicat とは ssh でつなぐ前提で、ドライバと LiDAR は raspicat 側で別に起動しておきます
 
 #### 引数
 
@@ -308,9 +308,9 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
 | `nav2_launch` | 空 | real だけ。`raspicat_navigation/launch/` の中のファイル名。空なら emcl2 は `real_nav2_emcl2.launch.py`、amcl は `amcl_raspciat_nav2.launch.py`（綴りは実際のファイル名のまま） |
 | `map` | 空 | real だけ・**必須**。地図の yaml の絶対パス |
 | `params_file` | 空 | real だけ。nav2・emcl2 のパラメータの yaml。空ならナビの launch の既定（`emcl2_nav2.param.yaml`。初期位置・パーティクル数は津田沼向けなので、自分の場所のものを渡す） |
-| `video_device` | 空 | real だけ。カメラのデバイス。空なら `config/camera_server.yaml` の値 |
+| `video_device` | 空 | real で `use_camera:=true` のとき。カメラのデバイス。空なら `config/camera_server.yaml` の値 |
 | `dry_run` | `false` | true ならリセットを呼ばない（判定と確率だけ） |
-| `use_camera` | `false` | カメラ画像も VLM に送るか |
+| `use_camera` | `false` | カメラ画像も VLM に送るか。real では true のときだけ camera_server を起動する（false ならカメラがつながっていなくてよい） |
 | `interval_sec` | `5.0` | 判定の間隔 [s] |
 | `model` | `claude-opus-5-5` | モデル名 |
 | `api` | `auto` | `auto` / `anthropic`（Claude の API に直接）/ `worker`。下の「API の設定」 |
@@ -333,7 +333,11 @@ ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py localizer:=amcl
 # 実機（地図・パラメータ・カメラは自分の環境のものに置き換える）
 ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real \
   map:=/home/<user>/maps/my_map.yaml \
-  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml \
+  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml
+
+# 実機で、カメラ画像も送る（camera_server も起動する）
+ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real \
+  map:=/home/<user>/maps/my_map.yaml use_camera:=true \
   video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
 
 # 実機でナビの launch を変える（中身が amcl なら localizer:=amcl も合わせる）

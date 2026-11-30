@@ -1,7 +1,8 @@
 """sim か実機の一式と、VLM で誘拐を検知・復帰させる 2 つのノードを 1 回で起動する
 
   robot:=sim  … sim_collection.launch.py（Gazebo＋nav2＋superposition。地図は iscas_museum に固定）
-  robot:=real … raspicat_navigation のナビの launch ＋ superposition ＋ camera_server
+  robot:=real … raspicat_navigation のナビの launch ＋ superposition
+                （use_camera:=true なら camera_server も）
                 （ドライバ・LiDAR は ssh 先の raspicat で別に起動しておく）
   どちらも最後に vlm_detector.launch.py（vlm_judge_node・kidnap_recovery_node）を呼ぶ。
 
@@ -12,7 +13,7 @@ API の設定：直接なら `export ANTHROPIC_API_KEY=<your-key>`、Worker な�
   ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py                    # sim
   ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py dry_run:=true gui:=true
   ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real \\
-      map:=/abs/path/map.yaml \\
+      map:=/abs/path/map.yaml use_camera:=true \\
       video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
 
 引数の一覧は README の「まとめて起動する」、または --show-args。
@@ -53,9 +54,9 @@ ARGS: dict[str, tuple[str, str]] = {
     'nav2_launch': ('', 'real だけ。raspicat_navigation/launch/ のファイル名（空なら localizer で決まる既定）'),
     'map': ('', 'real だけ・必須。地図の yaml の絶対パス'),
     'params_file': ('', 'real だけ。nav2・emcl2 のパラメータの yaml（空ならナビの launch の既定）'),
-    'video_device': ('', 'real だけ。カメラのデバイス（空なら config/camera_server.yaml の値）'),
+    'video_device': ('', 'real で use_camera:=true のとき。カメラのデバイス（空なら camera_server.yaml の値）'),
     'dry_run': ('false', 'true ならリセットを呼ばない'),
-    'use_camera': ('false', 'カメラ画像も VLM に送るか'),
+    'use_camera': ('false', 'カメラ画像も VLM に送るか（real では true のときだけ camera_server を起動）'),
     'interval_sec': ('5.0', '判定の間隔 [s]'),
     'model': ('claude-opus-5-5', 'モデル名'),
     'api': ('auto', 'auto / anthropic（Claude の API に直接）/ worker'),
@@ -78,7 +79,7 @@ def _config(name: str) -> PathJoinSubstitution:
 
 def _sim(get) -> list:
     actions = [_include(PACKAGE, 'sim_collection.launch.py', {'localizer': get('localizer')})]
-    if get('gui') == 'true':
+    if get('gui').lower() == 'true':
         actions.append(_include('gazebo_ros', 'gzclient.launch.py', {}))
     return actions
 
@@ -88,10 +89,7 @@ def _real(get) -> list:
     if not get('map'):
         raise RuntimeError('robot:=real では map:=<地図の yaml の絶対パス> を渡してください')
     nav2_launch = get('nav2_launch') or REAL_NAV2_LAUNCH[localizer]
-    camera_params: list = [_config('camera_server.yaml')]
-    if device := get('video_device'):
-        camera_params.append({'video_device': device})
-    return [
+    actions: list = [
         LogInfo(msg=f'[bringup] 実機：{NAV_PACKAGE}/{nav2_launch}・地図 {get("map")}'),
         _include(NAV_PACKAGE, nav2_launch, {
             'use_sim_time': 'False', 'map': get('map'), 'params_file': get('params_file'),
@@ -100,10 +98,17 @@ def _real(get) -> list:
         Node(package=PACKAGE, executable='superposition', name='superposition_node',
              output='screen',
              parameters=[_config('superposition.yaml'), PARTICLES[localizer]]),
-        Node(package=PACKAGE, executable='camera_server', name='camera_server_node',
-             output='screen',
-             parameters=camera_params),
     ]
+    # カメラ画像を送らないときは camera_server も起動しない（カメラがつながっていなくてもよい）
+    if get('use_camera').lower() == 'true':
+        camera_params: list = [_config('camera_server.yaml')]
+        if device := get('video_device'):
+            camera_params.append({'video_device': device})
+        actions.append(Node(package=PACKAGE, executable='camera_server', name='camera_server_node',
+                            output='screen', parameters=camera_params))
+    elif get('video_device'):
+        actions.append(LogInfo(msg='[bringup] use_camera:=false なので video_device は使わない'))
+    return actions
 
 
 def _setup(context: LaunchContext) -> list:

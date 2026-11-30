@@ -4,6 +4,51 @@ sim か実機で、VLM の誘拐の検知と復帰を動かすまでの手順で
 
 - 使う launch：`vlm_detector_bringup.launch.py`（sim／実機の一式と、検知の 2 つのノードを 1 回で起動する）
 - 端末の数：sim は 1 つ、実機は 2 つ（raspicat 側と PC 側）
+- 近道：パッケージの直下の `Makefile` を使うと、`source` から起動までを 1 つのコマンドで行えます（下の「Makefile で起動する」）
+
+---
+
+## Makefile で起動する
+
+パッケージの直下（`src/vlm_kidnapping_detect/`）で `make <ターゲット>` を打ちます。中で次の順に行います。
+1. ROS の環境とワークスペースの `install/setup.bash` を `source` する
+2. API の鍵のファイル（既定 `~/.config/vlm_api.env`）があれば `source` する。なければ、今の端末の環境変数を使う
+3. `vlm_detector_bringup.launch.py` を起動する
+
+実行するコマンドは、そのまま端末に表示されます（鍵の値は出ません）。
+
+```bash
+cd ~/raspicat2/src/vlm_kidnapping_detect
+make help                    # ターゲットと変数の一覧（今の値も出る）
+```
+
+| ターゲット | すること |
+| --- | --- |
+| `make sim-dry` | sim で判定と確率だけ見る（リセットしない、Gazebo の画面あり） |
+| `make sim` | sim でリセットまで動かす |
+| `make real-dry MAP=…` | 実機で判定と確率だけ見る（リセットしない）。`MAP` は必須 |
+| `make real MAP=…` | 実機でリセットまで動かす。`MAP` は必須 |
+| `make detector-dry` / `make detector` | 検知の 2 つのノードだけ（sim・実機は別に起動してある前提） |
+| `make build` | このパッケージと `raspicat_navigation` をビルドする |
+| `make test` | 単体テスト（API には送らない） |
+| `make show-args` | bringup の launch の引数の一覧 |
+
+変数で中身を変えられます（`make real-dry MAP=… VIDEO=…` のように後ろに書く）。
+
+| 変数 | 既定 | 内容 |
+| --- | --- | --- |
+| `WS` | Makefile の 2 つ上のディレクトリ | ワークスペース（`install/` がある所） |
+| `ROS_SETUP` | `/opt/ros/humble/setup.bash` | ROS の環境 |
+| `API_ENV` | `~/.config/vlm_api.env` | API の鍵を書いたファイル（0-3） |
+| `LOCALIZER` | `emcl2` | `emcl2` か `amcl` |
+| `API` | `auto` | `auto` / `anthropic` / `worker` |
+| `MAP` | 空 | 実機の地図の yaml の絶対パス（`real`・`real-dry` では必須） |
+| `PARAMS` | 空 | 実機の nav2・emcl2 のパラメータの yaml |
+| `CAMERA` | `false` | カメラ画像も VLM に送るか。実機では `true` のときだけ camera_server を起動する |
+| `VIDEO` | 空 | 実機のカメラのデバイス（by-id の名前。`CAMERA=true` のとき使う） |
+| `ARGS` | 空 | その他の launch 引数（例：`ARGS="interval_sec:=2.0"`） |
+
+他の PC でワークスペースの場所などが違うときは、`WS=… ROS_SETUP=…` を付けるか、Makefile の上のほうの変数を書き換えます。
 
 ---
 
@@ -61,9 +106,9 @@ export APP_ACCESS_TOKEN=<token>
 
 両方書いてあると Worker が使われます（直接にしたいときは起動時に `api:=anthropic`）。
 
-### 0-4. 実機だけ：カメラのデバイス名を調べる
+### 0-4. 実機でカメラ画像も送るときだけ：カメラのデバイス名を調べる
 
-カメラをつないだ機械で調べます。
+カメラ画像を送らない（`use_camera:=false`・`CAMERA=false`、既定）なら、この手順はいりません。カメラをつないだ機械で調べます。
 
 ```bash
 ls /dev/v4l/by-id/          # ...-video-index0 が映像用
@@ -99,6 +144,16 @@ ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py dry_run:=true g
 - `kidnap_recovery_node` が `[更新] … 誘拐の確率 …` を出す
 
 リセットまで動かすときは `dry_run:=true` を外します。amcl で試すときは `localizer:=amcl` を足します。
+
+Makefile なら、上の 3 行（`source` 2 つと `ros2 launch`）の代わりに次のとおりです。
+
+```bash
+cd ~/raspicat2/src/vlm_kidnapping_detect
+make sim-dry                 # 判定と確率だけ
+make sim                     # リセットまで
+make sim LOCALIZER=amcl      # amcl で
+make sim-dry CAMERA=true      # カメラ画像も送る
+```
 
 別の端末で確かめるとき:
 
@@ -137,8 +192,22 @@ source ~/.config/vlm_api.env
 
 ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real dry_run:=true \
   map:=/home/<user>/maps/my_map.yaml \
-  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml \
-  video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
+  params_file:=/home/<user>/maps/my_emcl2_nav2.param.yaml
+
+# カメラ画像も送るとき（camera_server も起動する）は、use_camera:=true と video_device:= を足す
+#   ... use_camera:=true video_device:=/dev/v4l/by-id/usb-XXXX-video-index0
+```
+
+Makefile なら次のとおりです。
+
+```bash
+cd ~/raspicat2/src/vlm_kidnapping_detect
+make real-dry MAP=/home/<user>/maps/my_map.yaml \
+  PARAMS=/home/<user>/maps/my_emcl2_nav2.param.yaml
+
+# カメラ画像も送るとき
+make real-dry MAP=/home/<user>/maps/my_map.yaml \
+  CAMERA=true VIDEO=/dev/v4l/by-id/usb-XXXX-video-index0
 ```
 
 - rviz が開くので、ずれていれば「2D Pose Estimate」で初期位置を合わせる
@@ -162,11 +231,12 @@ ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py robot:=real dry
 
 | 症状 | 見るところ |
 | --- | --- |
-| `API の環境変数がありません` で止まる | 0-3 の `source ~/.config/vlm_api.env` をしたか |
+| `API の環境変数がありません` で止まる | 0-3 の `source ~/.config/vlm_api.env` をしたか（Makefile なら `[make] … が無いので` と出ていないか） |
+| `make real` が `MAP=… を付けてください` で止まる | `make real MAP=<地図の yaml の絶対パス>` のように付ける |
 | `anthropic のパッケージがありません` | `pip install anthropic` |
 | `robot:=real では map:=… を渡してください` | 実機では `map:=` が必須 |
 | `[送信]` が出ない | `/vlm_context_image` が出ているか（`ros2 topic hz /vlm_context_image`）。`/kidnap_belief` の `holding` が true の間は送らない |
 | 判定が `読めず` ばかり | `judge/responses/` の応答の全文を見る（断られた・形式が違うなど） |
 | 実機でナビが起動しきらない | `nav2_launch` と `localizer` が合っているか、`/scan`・`odom→base_footprint` が来ているか |
-| カメラが `接続できません` | `video_device` が映像用（`...-video-index0`）か、カメラをつないだ機械で `camera_server` が動いているか |
+| カメラが `接続できません` | `video_device` が映像用（`...-video-index0`）か、カメラをつないだ機械で `camera_server` が動いているか。カメラ画像を送らないなら `CAMERA=false`（`use_camera:=false`）で camera_server は起動しない |
 | amcl なのにリセットが効かない | `localizer:=amcl` を付けたか（全域リセットの service 名が変わる） |

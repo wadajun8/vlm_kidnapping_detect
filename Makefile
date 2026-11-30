@@ -3,9 +3,10 @@
 #   make help                 … ターゲットと変数の一覧
 #   make sim-dry              … sim で判定と確率だけ見る（リセットしない、Gazebo の画面あり）
 #   make real-dry MAP=/abs/path/map.yaml PARAMS=/abs/path/params.yaml
+#   make sim-dry CAMERA=true  … カメラ画像も送る
 #
 # 中身は launch/vlm_detector_bringup.launch.py を呼ぶだけ（引数の説明は README の「まとめて起動する」、
-# 手順は docs/launch_guide.md）。ほかの引数は ARGS="interval_sec:=2.0 use_camera:=true" のように足す。
+# 手順は docs/launch_guide.md）。ほかの引数は ARGS="interval_sec:=2.0" のように足す。
 #
 # 【他の PC で動かすとき】変えるのは下の変数だけ（コマンドで WS=... のように上書きしてもよい）
 
@@ -19,6 +20,8 @@ API_ENV ?= $(HOME)/.config/vlm_api.env
 LOCALIZER ?= emcl2
 # auto / anthropic（Claude の API に直接）/ worker
 API ?= auto
+# カメラ画像も VLM に送るか（true / false）。実機では true のときだけ camera_server を起動する
+CAMERA ?= false
 # 実機：地図の yaml（必須）・nav2 と emcl2 のパラメータの yaml・カメラのデバイス（空なら各既定）
 MAP ?=
 PARAMS ?=
@@ -31,7 +34,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 LAUNCH := ros2 launch vlm_kidnapping_detect vlm_detector_bringup.launch.py
-COMMON := localizer:=$(LOCALIZER) api:=$(API) $(ARGS)
+COMMON := localizer:=$(LOCALIZER) api:=$(API) use_camera:=$(CAMERA) $(ARGS)
 REAL_ARGS = robot:=real map:=$(MAP) $(if $(PARAMS),params_file:=$(PARAMS)) $(if $(VIDEO),video_device:=$(VIDEO))
 
 # ROS とワークスペースと API の鍵を読み込んでから、その後のコマンドを実行する
@@ -51,7 +54,7 @@ help: ## ターゲットと変数の一覧
 	@echo
 	@echo "変数（今の値）:"
 	@echo "  WS=$(WS)"
-	@echo "  API_ENV=$(API_ENV)  LOCALIZER=$(LOCALIZER)  API=$(API)"
+	@echo "  API_ENV=$(API_ENV)  LOCALIZER=$(LOCALIZER)  API=$(API)  CAMERA=$(CAMERA)"
 	@echo "  MAP=$(MAP)  PARAMS=$(PARAMS)  VIDEO=$(VIDEO)  ARGS=$(ARGS)"
 
 build: ## このパッケージと raspicat_navigation をビルドする
