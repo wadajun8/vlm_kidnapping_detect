@@ -31,6 +31,7 @@ set(NODES
   "kidnap_recovery_node:vlm_kidnapping_detect/detector/kidnap_recovery_node.py"
   "emcl2_log_relay:vlm_kidnapping_detect/bringup/emcl2_log_relay.py"
   "sim_motor_keeper:vlm_kidnapping_detect/bringup/sim_motor_keeper.py"
+  "sim_teleporter:vlm_kidnapping_detect/bringup/sim_teleporter.py"
 )
 foreach(node IN LISTS NODES)
   string(REPLACE ":" ";" node "${node}")
@@ -47,6 +48,7 @@ install(FILES
   vlm_kidnapping_detect/detector/belief.py
   vlm_kidnapping_detect/detector/belief_plot.py
   vlm_kidnapping_detect/detector/worker_client.py
+  vlm_kidnapping_detect/detector/prompt_v3.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -78,5 +80,36 @@ install(DIRECTORY resource/
   DESTINATION share/${PROJECT_NAME}/resource
 )
 ament_index_register_resource(${PROJECT_NAME} CONTENT "")
+
+# RViz のツール「Teleport」（/teleport_pose に姿勢を出し、sim_teleporter がロボットを運ぶ）と
+# パネル「Kidnap detector」（検知の開始／停止・設定の変更）。どちらも rviz_plugins/
+# ライブラリ名は rosidl が使う ${PROJECT_NAME} と重ならないようにする
+find_package(rclcpp REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rviz_common REQUIRED)
+find_package(rviz_default_plugins REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(rcl_interfaces REQUIRED)
+find_package(Qt5 REQUIRED COMPONENTS Widgets)
+set(CMAKE_AUTOMOC ON)
+add_library(${PROJECT_NAME}_rviz_plugins SHARED
+  rviz_plugins/teleport_tool.cpp
+  rviz_plugins/teleport_tool.hpp
+  rviz_plugins/detector_panel.cpp
+  rviz_plugins/detector_panel.hpp
+)
+target_compile_features(${PROJECT_NAME}_rviz_plugins PUBLIC cxx_std_17)
+ament_target_dependencies(${PROJECT_NAME}_rviz_plugins
+  rclcpp pluginlib rviz_common rviz_default_plugins geometry_msgs std_srvs rcl_interfaces
+)
+# このパッケージの msg（KidnapBelief）を C++ で使う
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
+target_link_libraries(${PROJECT_NAME}_rviz_plugins Qt5::Widgets "${cpp_typesupport_target}")
+install(TARGETS ${PROJECT_NAME}_rviz_plugins
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+pluginlib_export_plugin_description_file(rviz_common rviz_plugins/plugins.xml)
 
 ament_package()

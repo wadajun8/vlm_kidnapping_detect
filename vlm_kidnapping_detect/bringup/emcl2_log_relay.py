@@ -14,6 +14,7 @@ bringup では emcl2 のターミナルへのログを止める（--disable-stdo
 """
 import os
 import re
+import signal
 import time
 from pathlib import Path
 from typing import Optional
@@ -112,6 +113,7 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C の 2 回目（launch から）で後片付けが切れないように
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

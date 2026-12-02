@@ -4,8 +4,10 @@
   robot:=real … raspicat_navigation のナビの launch ＋ superposition
                 （use_camera:=true なら camera_server も）
                 （ドライバ・LiDAR は ssh 先の raspicat で別に起動しておく）
-  どちらも最後に vlm_detector.launch.py（vlm_judge_node・kidnap_recovery_node）を呼ぶ。
+  どちらも最後に vlm_detector.launch.py（vlm_judge_node・kidnap_recovery_node）を呼ぶ
+  （use_vlm:=false なら呼ばない。API に送らずに sim・実機と rviz だけ動かす）。
   sim では sim_motor_keeper（1 分ごとに /motor_power）も起動する（motor_keeper:=false で止める）。
+  sim では sim_teleporter も起動する（rviz の「Teleport」で置いた位置に Gazebo のロボットを運ぶ）。
   emcl2 のときは、emcl2 のログをターミナルに出さず（emcl2_quiet:=true が既定）、
   emcl2_log_relay がログファイルから WARN 以上だけを出し直す。
 
@@ -47,7 +49,7 @@ PARTICLES = {
 }
 REAL_ONLY = ('nav2_launch', 'map', 'params_file', 'video_device')
 # vlm_detector.launch.py にそのまま渡す引数
-DETECTOR_ARGS = ('dry_run', 'use_camera', 'interval_sec', 'model', 'api', 'out_dir')
+DETECTOR_ARGS = ('detect_on_start', 'dry_run', 'use_camera', 'interval_sec', 'model', 'api', 'out_dir')
 
 ARGS: dict[str, tuple[str, str]] = {
     'robot': ('sim', 'sim または real'),
@@ -61,6 +63,9 @@ ARGS: dict[str, tuple[str, str]] = {
     'map': ('', 'real だけ・必須。地図の yaml の絶対パス'),
     'params_file': ('', 'real だけ。nav2・emcl2 のパラメータの yaml（空ならナビの launch の既定）'),
     'video_device': ('', 'real で use_camera:=true のとき。カメラのデバイス（空なら camera_server.yaml の値）'),
+    'use_vlm': ('true', 'false なら検知の 2 つのノード（vlm_judge_node・kidnap_recovery_node）を起動しない'
+                '（API に送らない。sim・実機・superposition・rviz だけ動かす。確率のグラフは出ない）'),
+    'detect_on_start': ('false', 'true なら起動したらすぐ API に送り始める（false なら RViz の検知パネルの「開始」を待つ）'),
     'dry_run': ('false', 'true ならリセットを呼ばない'),
     'use_camera': ('false', 'カメラ画像も VLM に送るか（real では true のときだけ camera_server を起動）'),
     'interval_sec': ('5.0', '判定の間隔 [s]'),
@@ -89,6 +94,9 @@ def _sim(get) -> list:
     if get('motor_keeper').lower() == 'true':
         actions.append(Node(package=PACKAGE, executable='sim_motor_keeper',
                             name='sim_motor_keeper', output='screen', emulate_tty=True))
+    # rviz の「Teleport」（/teleport_pose）で置いた位置に、Gazebo のロボットを運ぶ
+    actions.append(Node(package=PACKAGE, executable='sim_teleporter', name='sim_teleporter',
+                        output='screen', emulate_tty=True))
     if get('gui').lower() == 'true':
         actions.append(_include('gazebo_ros', 'gzclient.launch.py', {}))
     # sim_collection.launch.py はデータ収集用に rviz を切っているので、ここで開く
@@ -158,6 +166,10 @@ def _setup(context: LaunchContext) -> list:
     if localizer == 'emcl2' and get('emcl2_quiet').lower() == 'true':
         actions.append(Node(package=PACKAGE, executable='emcl2_log_relay', name='emcl2_log_relay',
                             output='screen', emulate_tty=True))
+
+    if get('use_vlm').lower() != 'true':
+        actions.append(LogInfo(msg='[bringup] use_vlm:=false なので検知のノードは起動しない（API に送らない）'))
+        return actions
 
     detector = {k: get(k) for k in DETECTOR_ARGS}
     detector |= {'localizer': localizer, 'use_sim_time': 'true' if robot == 'sim' else 'false'}

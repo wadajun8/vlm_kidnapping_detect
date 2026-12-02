@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import signal
 from typing import Deque, List, Optional, Sequence, Tuple, Union
 
 import cv2
@@ -29,6 +30,7 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseArray, Quaternion
 from nav2_msgs.msg import ParticleCloud
 from nav_msgs.msg import OccupancyGrid
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
@@ -466,6 +468,8 @@ class Superposition(Node):
         self.capture_timer = self.create_timer(
             self.params.capture_interval_sec, self._on_capture_timer)
         self.monitor_timer = self.create_timer(1.0, self._on_monitor_timer)
+        # 重ねる回数・間隔は動いている間に変えられる（RViz の検知パネル・ros2 param set）
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         interval = self.params.capture_interval_sec
         self.get_logger().info(
@@ -483,6 +487,38 @@ class Superposition(Node):
             f'show_best_pose={self.params.show_best_pose}, '
             f'laser_alpha={self.renderer.config.laser_alpha}, '
             f'particle_alpha={self.renderer.config.particle_alpha})')
+
+    def _on_set_parameters(self, params) -> SetParametersResult:
+        """snapshot_count・capture_interval_sec をその場で反映する（履歴は空にし、たまるまで配信しない）。
+
+        ほかのパラメータは起動のときだけ。vlm_judge_node はこの 2 つを /parameter_events で知り、
+        プロンプト v3 の数をそれに合わせる。
+        """
+        live = {'snapshot_count', 'capture_interval_sec'}
+        for prm in params:
+            if prm.name not in live:
+                return SetParametersResult(
+                    successful=False,
+                    reason=f'{prm.name} は起動のときだけ決められる（変えられるのは {sorted(live)}）')
+            if prm.name == 'snapshot_count' and not 1 <= int(prm.value) <= 30:
+                return SetParametersResult(successful=False, reason='snapshot_count は 1〜30')
+            if prm.name == 'capture_interval_sec' and not float(prm.value) > 0.0:
+                return SetParametersResult(successful=False, reason='capture_interval_sec は正の数')
+        for prm in params:
+            before = getattr(self.params, prm.name)
+            if before == prm.value:
+                continue
+            setattr(self.params, prm.name, prm.value)
+            if prm.name == 'capture_interval_sec':
+                self.capture_timer.cancel()
+                self.destroy_timer(self.capture_timer)
+                self.capture_timer = self.create_timer(
+                    self.params.capture_interval_sec, self._on_capture_timer)
+            self.snapshot_history = deque(maxlen=self.params.snapshot_count)
+            self.get_logger().info(
+                f'[設定] {prm.name}：{before} → {prm.value}'
+                f'（履歴を空にした。{self.params.snapshot_count}枚たまったらパブリッシュを再開）')
+        return SetParametersResult(successful=True)
 
     # ------------------------------------------------------------------
     # 初期化
@@ -823,20 +859,23 @@ class Superposition(Node):
 
 
 def main(args=None) -> None:
-    # rclpyのSIGINTハンドラはcontextを先に閉じてしまい「終了」ログを出せないため無効化し、
-    # KeyboardInterruptで抜けてからshutdownする
+    # rclpyのSIGINTハンドラはcontextを先に閉じてしまい「終了」ログを出せないため無効化する。
+    # KeyboardInterruptで抜ける形だと、メッセージを受け取るC++の処理の最中にSIGINTが当たったとき
+    # RuntimeError（Unable to convert call argument）になってTracebackで落ちるので、
+    # SIGINT・SIGTERMでは旗を立てるだけにし、spin_onceのループを抜けてからshutdownする
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = Superposition()
+    stop = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.append(True))
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while rclpy.ok() and not stop:
+            rclpy.spin_once(node, timeout_sec=0.1)
     finally:
         node.get_logger().info('終了')
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()

@@ -10,6 +10,7 @@ sim のドライバ（raspicat_sim）は、cmd_vel が 60 秒来ないとモー�
 一度入るまで（service が無い・失敗した間）は retry_sec ごとに試す（起動直後に 1 分待たないため）。
 ログは状態（service が無い／入った／失敗）が変わったときだけ出す。実機では起動しない（手で呼ぶ）。
 """
+import signal
 from typing import Optional
 
 import rclpy
@@ -74,6 +75,7 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C の 2 回目（launch から）で後片付けが切れないように
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

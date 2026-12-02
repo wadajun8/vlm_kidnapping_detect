@@ -12,12 +12,16 @@
     待ち終わるまでの時刻の画像の判定は使わない。確率は「正常」が続いたときの値に戻す
   - 「正常」が stage_reset_sec 続いたら段階 0 に戻す
 - dry_run=true ならリセットは呼ばず、呼んだはずの内容を出すだけ（待ちもしない）
+- threshold・dry_run は動いている間に変えられる（RViz の検知パネル・ros2 param set）。変えたことは belief.jsonl に残す
+- ~/reset_belief（std_srvs/Trigger）で、確率を「正常」が続いたときの値に戻し、段階を 0 に、履歴を空にする
+  （自分で 2D Pose Estimate して位置を直したときなど。グラフに灰色の縦線を出す）
 - 判定ごとの確率とリセットの内容は端末に出し、out_dir/belief.jsonl に残す
 - 確率のグラフを plot_period_sec ごとに /kidnap_belief_plot（Image）に出す（RViz で見る）。止めたときは out_dir/belief.png に残す
 """
 import json
 import math
 import os
+import signal
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,11 +34,12 @@ import rclpy  # noqa: E402
 from geometry_msgs.msg import PoseWithCovarianceStamped  # noqa: E402
 from rclpy.duration import Duration  # noqa: E402
 from rclpy.executors import ExternalShutdownException  # noqa: E402
+from rcl_interfaces.msg import SetParametersResult  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.qos import QoSProfile, ReliabilityPolicy  # noqa: E402
 from rclpy.time import Time  # noqa: E402
 from sensor_msgs.msg import Image  # noqa: E402
-from std_srvs.srv import Empty  # noqa: E402
+from std_srvs.srv import Empty, Trigger  # noqa: E402
 from tf2_ros import Buffer, TransformException, TransformListener  # noqa: E402
 
 from belief import (ANCHOR_MODES, KIDNAPPED, NORMAL, BeliefFilter, Entry, Pose2D,  # noqa: E402
@@ -112,6 +117,8 @@ class KidnapRecoveryNode(Node):
         self.plot_pub = self.create_publisher(Image, '/kidnap_belief_plot', 1)
         self.create_subscription(VlmJudgment, '/vlm_judgment', self._on_judgment, JUDGMENT_QOS)
         self.create_timer(0.5, self._tick)
+        self.create_service(Trigger, '~/reset_belief', self._on_reset_belief)
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         n1 = self.filter.consecutive_to_cross(self.threshold)
         self.get_logger().info(f'[準備] 尤度 P(誘拐状態|誘拐)={self.filter.p_kid_given_kid:g}・P(誘拐状態|正常)='
@@ -121,6 +128,49 @@ class KidnapRecoveryNode(Node):
                                f'段階を戻すまで {self.stage_reset_sec:g} 秒'
                                f'{"・dry run（リセットは呼ばない）" if self.dry_run else ""}')
         self.get_logger().info(f'[準備] 記録先 {self.out}')
+
+    # ---------------------------------------------------------------- 設定を変える
+    def _on_set_parameters(self, params):
+        """threshold・dry_run をその場で反映する。ほかは起動のときだけ。"""
+        live = {'threshold', 'dry_run'}
+        for prm in params:
+            if prm.name not in live:
+                return SetParametersResult(successful=False,
+                                           reason=f'{prm.name} は起動のときだけ決められる（変えられるのは {sorted(live)}）')
+            if prm.name == 'threshold' and not 0.0 < prm.value < 1.0:
+                return SetParametersResult(successful=False, reason='threshold は 0 と 1 の間')
+            if prm.name == 'threshold' and prm.value <= self.baseline:
+                return SetParametersResult(
+                    successful=False, reason=f'threshold は「正常」が続いたときの確率 {self.baseline:.3f} より大きく')
+        for prm in params:
+            before = getattr(self, prm.name)
+            if before == prm.value:
+                continue
+            setattr(self, prm.name, prm.value)
+            extra = ''
+            if prm.name == 'threshold':
+                extra = f'（「誘拐状態」{self.filter.consecutive_to_cross(self.threshold)} 回連続で超える）'
+            if prm.name == 'dry_run':
+                extra = '（リセットは呼ばない）' if self.dry_run else '（しきい値を超えたらリセットする）'
+            self.get_logger().info(f'[設定] {prm.name}：{before} → {prm.value}{extra}')
+            self._log({'event': 'param', 'name': prm.name, 'before': before, 'after': prm.value})
+        self._publish_belief()
+        return SetParametersResult(successful=True)
+
+    def _on_reset_belief(self, request, response):
+        before = self.b
+        now = self._now()
+        self.b = self.baseline
+        self.stage = 0
+        self.history = []
+        self.normal_since = None
+        self.plot_resets.append(Reset(now, 'manual', now))
+        self.get_logger().info(f'[手で戻す] 誘拐の確率 {before:.3f} → {self.baseline:.3f}、段階 0 に戻した')
+        self._log({'event': 'manual_reset', 'before': before, 'after': self.baseline})
+        self._publish_belief()
+        response.success = True
+        response.message = f'誘拐の確率を {before:.3f} から {self.baseline:.3f} に戻した'
+        return response
 
     # ---------------------------------------------------------------- 受信
     def _now(self) -> float:
@@ -306,6 +356,7 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C の 2 回目（launch から）で後片付けが切れないように
         try:
             print(f'[グラフ] 誘拐の確率のグラフ（判定 {len(node.plot_points)} 回・リセット {len(node.plot_resets)} 回）を '
                   f'{node.save_plot()} に保存した', flush=True)

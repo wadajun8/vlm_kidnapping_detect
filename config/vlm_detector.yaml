@@ -6,13 +6,17 @@ vlm_judge_node:
     #   直接：export ANTHROPIC_API_KEY=<your-key>（pip install anthropic）
     #   Worker：export WORKER_URL=https://<your-worker>・export APP_ACCESS_TOKEN=<token>
     api: auto
+    # false のあいだは API に送らない（起動したときは停止中）。RViz の検知パネルの「開始」で true にする
+    # 動いている間に変えられるもの：enabled・interval_sec・use_camera・model（パネル・ros2 param set）
+    enabled: false
     # 既定は連続判定の実験 2026_11_12_seq_claude_opus の「カメラなし」と同じ
     model: claude-opus-5-5
     max_tokens: 16000
     thinking_adaptive: true       # thinking {type: adaptive, display: summarized} を送る
     effort: medium                # 空文字なら output_config を送らない
     use_camera: false             # true でカメラ画像も送る（プロンプトは v2_overlay_camera.md）
-    prompt_file: ""               # 空ならパッケージの prompts/v2_overlay(.md / _camera.md) を使う
+    prompt_file: ""               # 空ならパッケージの prompts/v3_overlay(.md / _camera.md) を使う（superposition の重ねる回数・間隔で穴を埋める。既定の 5 回・1 秒ごとなら v2 と同じ文）
+    overlay_node: /superposition_node   # 重ねる回数・間隔を読むノード
     interval_sec: 5.0             # 判定の間隔（use_sim_time なら シミュレーション時間）
     max_in_flight: 6              # 同時に待つ応答の上限
     timeout_sec: 60.0             # これより遅い応答は、返っても新しい判定に追い越されていて使われにくい
@@ -23,10 +27,9 @@ vlm_judge_node:
     map_frame: map
     odom_frame: odom
     base_frame: base_footprint
-    # Ctrl+C で止めたときに出す金額の目安 [USD / 100 万トークン]。claude-opus-5-5 の価格。model を変えたらここも変える
-    # （思考のトークンは出力に含まれる。キャッシュのトークンは金額に入れない）
-    price_input_per_mtok: 4.0
-    price_output_per_mtok: 20.0
+    # Ctrl+C で止めたときに出す金額の目安 [USD / 100 万トークン]。"モデル:入力:出力"（Anthropic の API の料金、2026/11 時点）
+    # （思考のトークンは出力に含まれる。キャッシュのトークンは金額に入れない。Haiku 5.5 は入力 10 万トークンまでの料金）
+    prices: ["claude-opus-5-5:4.0:20.0", "claude-sonnet-5-5:2.0:10.0", "claude-haiku-5-5:0.1:0.5"]
 
 kidnap_recovery_node:
   ros__parameters:
@@ -37,7 +40,7 @@ kidnap_recovery_node:
     # q（判定 1 回の間に誘拐される確率）としきい値は、上の尤度で
     # 「誘拐状態」1 回では超えず（0.41）、2 回連続で超える（0.84）ように決めた
     q: 0.05
-    threshold: 0.6
+    threshold: 0.6                # 動いている間に変えられる（検知パネル・ros2 param set）。dry_run も同じ
     # 戻す先：last_normal（最後に「正常」と答えた画像）/ last_below_baseline（確率が落ち着いた値以下だった最後の画像）
     #         / last_below_threshold（しきい値を超える直前の画像）
     anchor_mode: last_normal

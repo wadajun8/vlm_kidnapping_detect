@@ -48,6 +48,13 @@ STATE_PLUGIN = """
       <update_rate>20.0</update_rate>
     </plugin>"""
 
+# Gazebo の画面（gzclient）の最初の視点。重畳画像と同じく、地図全体を真上から、地図の +y が上になる向きで見る。
+# 中心は iscas_museum_map（391×454 px、0.05 m/px、origin (-9.46, -9.11)）の中心 map (0.31, 2.24) = world (0.31, 0.24)。
+# 高さは縦 22.7 m が既定の画角（横 60°）・横長の窓に収まるように決めた。pitch をちょうど 90° にすると
+# orbit の視点が回せなくなることがあるので少しだけ小さくする。画面の見た目だけで、gzserver・データには関係しない
+USER_CAMERA_POSE_TAG = "<pose frame=''>5 -5 2 0 0.275643 2.35619</pose>"
+USER_CAMERA_POSE_TOP = "<pose frame=''>0.31 0.24 38 0 1.5697 1.5708</pose>"
+
 # スポーン位置（Gazebo world 座標）。iscas_museum_map は world (0, -2) を map 原点として作られているため、
 # ここにスポーンすると localizer の初期姿勢 map (0, 0, 0) と一致する（world→map は y に +2.0）
 SPAWN_WORLD_XY = ('0.0', '-2.0')
@@ -70,13 +77,18 @@ def encoder_odom_robot_description() -> str:
 
 
 def world_with_state_plugin() -> str:
-    """iscas_museum.world に gazebo_ros_state を挿入した world を一時ファイルに書き、そのパスを返す"""
+    """iscas_museum.world に gazebo_ros_state を挿入し、画面の最初の視点を真上にした world を
+    一時ファイルに書き、そのパスを返す"""
     world = os.path.join(
         get_package_share_directory('raspicat_gazebo'), 'worlds', 'iscas_museum.world')
     with open(world) as f:
         sdf = f.read()
     if sdf.count(WORLD_TAG) != 1:
         raise RuntimeError(f'world 内に {WORLD_TAG} が1つだけ存在する前提が崩れています')
+    if sdf.count(USER_CAMERA_POSE_TAG) == 1:
+        sdf = sdf.replace(USER_CAMERA_POSE_TAG, USER_CAMERA_POSE_TOP)
+    else:
+        print(f'[sim_collection] world の user_camera の pose が想定と違うので、視点は変えない：{USER_CAMERA_POSE_TAG}')
     out = tempfile.NamedTemporaryFile(
         'w', prefix='iscas_museum_state_', suffix='.world', delete=False)
     with out:

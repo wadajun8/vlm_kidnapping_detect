@@ -5,6 +5,7 @@
 """USBカメラの画像を /camera/color/image_raw へ配信するノード"""
 
 import os
+import signal
 
 os.environ.setdefault('OPENCV_LOG_LEVEL', 'ERROR')
 
@@ -97,6 +98,7 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C の 2 回目（launch から）で後片付けが切れないように
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

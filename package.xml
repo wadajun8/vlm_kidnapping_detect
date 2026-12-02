@@ -20,6 +20,22 @@
   <!-- vlm_judge_node -->
   <exec_depend>python3-requests</exec_depend>
 
+  <!-- rviz_plugins/（RViz のツール「Teleport」） -->
+  <depend>rclcpp</depend>
+  <depend>pluginlib</depend>
+  <depend>rviz_common</depend>
+  <depend>rviz_default_plugins</depend>
+  <build_depend>qtbase5-dev</build_depend>
+
+  <!-- sim の一式（vlm_detector_bringup.launch.py・sim_collection.launch.py）。取ってくる先は vlm_kidnapping_detect.repos -->
+  <exec_depend>raspicat_gazebo</exec_depend>
+  <exec_depend>raspicat_navigation</exec_depend>
+  <exec_depend>raspicat_description</exec_depend>
+  <exec_depend>emcl2</exec_depend>
+  <exec_depend>nav2_amcl</exec_depend>
+  <exec_depend>nav2_rviz_plugins</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+
   <!-- data_collection/ -->
   <depend>gazebo_msgs</depend>
   <depend>tf2_ros</depend>

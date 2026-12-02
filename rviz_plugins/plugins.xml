@@ -1,0 +1,18 @@
+<library path="vlm_kidnapping_detect_rviz_plugins">
+  <class name="vlm_kidnapping_detect/Teleport"
+         type="vlm_kidnapping_detect::TeleportTool"
+         base_class_type="rviz_common::Tool">
+    <description>
+      クリックで位置、ドラッグで向きを決め、PoseStamped を /teleport_pose に出す。
+      sim では sim_teleporter がそれを受け取り、Gazebo のロボットをその位置に運ぶ（体ごと運ばれる誘拐）。
+    </description>
+  </class>
+  <class name="vlm_kidnapping_detect/KidnapDetector"
+         type="vlm_kidnapping_detect::DetectorPanel"
+         base_class_type="rviz_common::Panel">
+    <description>
+      VLM の誘拐の検知を開始／停止し、API を呼ぶ間隔・重ねる回数と間隔・カメラ・モデル・しきい値・
+      リセットする／しないをその場で変えるパネル。確率を初期値に戻すボタンもある。
+    </description>
+  </class>
+</library>

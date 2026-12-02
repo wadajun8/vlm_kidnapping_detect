@@ -24,6 +24,7 @@ POINT_KIDNAPPED = (0, 140, 255)  # オレンジ
 POINT_NORMAL = (40, 170, 40)     # 緑
 RESET = (170, 0, 170)          # 紫（リセット開始の縦線）
 HOLD = (240, 220, 245)         # 待ちの帯
+MANUAL = (120, 120, 120)       # 灰色（手で確率を戻した縦線）
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 MARGIN_L, MARGIN_R, MARGIN_T, MARGIN_B = 55, 15, 40, 35
@@ -39,7 +40,7 @@ class Point:
 @dataclass
 class Reset:
     t: float          # しきい値を超えた（リセットを始めた）時刻 [s]
-    kind: str         # 'initialpose' / 'global_localization'
+    kind: str         # 'initialpose' / 'global_localization' / 'manual'（手で確率を戻した）
     hold_until: float  # 待ち終わる時刻 [s]（待たないときは t と同じ）
     dry_run: bool = False
 
@@ -104,9 +105,12 @@ def draw_belief_plot(points: Sequence[Point], resets: Sequence[Reset], *, start:
     shown = [r for r in resets if t_lo <= r.t <= t_hi]
     for i, r in enumerate(shown):
         x = px(r.t)
-        cv2.line(img, (x, y0), (x, y1), RESET, 3)
+        manual = r.kind == 'manual'
+        color = MANUAL if manual else RESET
+        cv2.line(img, (x, y0), (x, y1), color, 2 if manual else 3)
         # 文字は 2 行。右に入らなければ線の左に置き、隣どうしで重ならないよう高さを交互にずらす
-        texts = ['KIDNAPPED -> RESET', f'({"dry run" if r.dry_run else r.kind})']
+        texts = (['MANUAL', '(back to baseline)'] if manual else
+                 ['KIDNAPPED -> RESET', f'({"dry run" if r.dry_run else r.kind})'])
         sizes = [cv2.getTextSize(s, FONT, 0.45, 1)[0] for s in texts]
         tw = max(w for w, _ in sizes)
         th = sizes[0][1]
@@ -114,7 +118,7 @@ def draw_belief_plot(points: Sequence[Point], resets: Sequence[Reset], *, start:
         ty = y0 + 4 + (i % 2) * (2 * th + 16)
         cv2.rectangle(img, (tx - 2, ty), (tx + tw + 2, ty + 2 * th + 12), BG, -1)
         for j, s in enumerate(texts):
-            cv2.putText(img, s, (tx, ty + th + 2 + j * (th + 6)), FONT, 0.45, RESET, 1,
+            cv2.putText(img, s, (tx, ty + th + 2 + j * (th + 6)), FONT, 0.45, color, 1,
                         cv2.LINE_AA)
 
     # 確率の線と判定の点
