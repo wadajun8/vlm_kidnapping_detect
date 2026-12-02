@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'vlm_kidnapping_detect', 'detector'))
 
 from belief import (KIDNAPPED, NORMAL, BeliefFilter, Entry, Pose2D, corrected_pose,  # noqa: E402
-                    select_anchor)
+                    insert_by_stamp, normal_since, recompute, select_anchor)
 
 # config/vlm_detector.yaml の既定値
 F = BeliefFilter(p_kid_given_kid=0.594, p_kid_given_normal=0.086, q=0.05)
@@ -92,3 +92,63 @@ def test_anchor_none_and_bad_mode():
     assert select_anchor([], 'last_normal', baseline=0.04, threshold=TH) is None
     with pytest.raises(ValueError):
         select_anchor([], 'foo', baseline=0.04, threshold=TH)
+
+
+# ---------------------------------------------------------------- 時刻順に計算し直す
+def _e(i, t, label):
+    return Entry(i, t, label, 0.0, 0.0, None, None)
+
+
+def _run(arrivals):
+    """届いた順に入れて計算し直し、最後の確率と履歴を返す。"""
+    hist = []
+    for e in arrivals:
+        hist, _ = insert_by_stamp(hist, e)
+        hist = recompute(F, F.baseline(), hist)
+    return hist[-1].posterior, hist
+
+
+def test_insert_by_stamp_order():
+    hist = [_e(0, 1.0, NORMAL), _e(2, 3.0, NORMAL)]
+    out, i = insert_by_stamp(hist, _e(1, 2.0, KIDNAPPED))
+    assert i == 1 and [e.id for e in out] == [0, 1, 2]
+    out, i = insert_by_stamp(hist, _e(3, 3.0, KIDNAPPED))   # 同じ時刻なら後ろ
+    assert i == 2 and [e.id for e in out] == [0, 2, 3]
+    assert [e.id for e in hist] == [0, 2]                    # 元のリストは変えない
+
+
+def test_recompute_matches_in_order_steps():
+    labels = [NORMAL, KIDNAPPED, NORMAL, KIDNAPPED, KIDNAPPED]
+    hist = recompute(F, F.baseline(), [_e(i, float(i), lab) for i, lab in enumerate(labels)])
+    b = F.baseline()
+    for e, lab in zip(hist, labels):
+        prior, b = F.step(b, lab)
+        assert e.prior == pytest.approx(prior) and e.posterior == pytest.approx(b)
+
+
+def test_late_arrival_same_as_in_order():
+    in_order = [_e(0, 0.0, NORMAL), _e(1, 5.0, KIDNAPPED), _e(2, 10.0, KIDNAPPED)]
+    late = [in_order[0], in_order[2], in_order[1]]          # #1 が #2 より後に届く
+    b1, h1 = _run(in_order)
+    b2, h2 = _run(late)
+    assert b2 == pytest.approx(b1) and b2 > TH
+    assert [e.id for e in h2] == [0, 1, 2]
+
+
+def test_late_arrival_crossing_only_in_the_past():
+    # 届いた順：誘拐状態(0)・正常(10)・正常(15)。遅れて 誘拐状態(5) が届く
+    # 時刻順では 0.406 → 0.842（超える）→ 0.715 → 0.545。最新の値はしきい値以下なので、リセットしない側
+    arrivals = [_e(0, 0.0, KIDNAPPED), _e(2, 10.0, NORMAL), _e(3, 15.0, NORMAL)]
+    b_before, _ = _run(arrivals)
+    assert b_before < TH
+    b_after, hist = _run(arrivals + [_e(1, 5.0, KIDNAPPED)])
+    assert [e.id for e in hist] == [0, 1, 2, 3]
+    assert hist[1].posterior > TH
+    assert b_after < TH
+
+
+def test_normal_since():
+    assert normal_since([]) is None
+    assert normal_since([_e(0, 1.0, NORMAL), _e(1, 2.0, KIDNAPPED)]) is None
+    hist = [_e(0, 1.0, NORMAL), _e(1, 2.0, KIDNAPPED), _e(2, 3.0, NORMAL), _e(3, 4.0, NORMAL)]
+    assert normal_since(hist) == 3.0

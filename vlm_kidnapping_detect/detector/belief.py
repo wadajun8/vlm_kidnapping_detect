@@ -7,11 +7,13 @@ kidnap_recovery_node.py から使う。test/test_belief.py で確かめる。
   更新：b ← L·b / (L·b + L'·(1 − b))
         「誘拐状態」と答えたとき L = P(誘拐状態 | 誘拐)、L' = P(誘拐状態 | 正常)
         「正常」と答えたとき     L = 1 − P(誘拐状態 | 誘拐)、L' = 1 − P(誘拐状態 | 正常)
+遅れて届いた判定も使えるように、前のリセット（か起動）の後の判定を画像の時刻順に並べ、
+確率を「正常」が続いたときの値から計算し直す（recompute）。q は判定 1 回ごとのまま。
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
 NORMAL = 'normal'
@@ -133,3 +135,32 @@ def select_anchor(history: Sequence[Entry], mode: str, *, baseline: float, thres
         if mode == 'last_below_threshold' and e.posterior <= threshold:
             return e
     return None
+
+
+# ---------------------------------------------------------------- 時刻順に計算し直す
+def insert_by_stamp(history: Sequence[Entry], entry: Entry) -> tuple[list[Entry], int]:
+    """entry を画像の時刻順の位置に入れた新しいリストと、入れた位置を返す（同じ時刻なら後ろに入れる）。"""
+    i = len(history)
+    while i > 0 and history[i - 1].stamp > entry.stamp:
+        i -= 1
+    return list(history[:i]) + [entry] + list(history[i:]), i
+
+
+def recompute(belief: BeliefFilter, start: float, history: Sequence[Entry]) -> list[Entry]:
+    """history（画像の時刻順）を start から順に更新し、prior・posterior を入れ直したリストを返す。"""
+    out = []
+    b = start
+    for e in history:
+        prior, b = belief.step(b, e.label)
+        out.append(replace(e, prior=prior, posterior=b))
+    return out
+
+
+def normal_since(history: Sequence[Entry]) -> Optional[float]:
+    """最後に続いている「正常」の最初の画像の時刻。最後が「正常」でなければ None。"""
+    since = None
+    for e in reversed(history):
+        if e.label != NORMAL:
+            break
+        since = e.stamp
+    return since

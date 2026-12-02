@@ -482,10 +482,10 @@ ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_
 
 ### kidnap_recovery_node
 
-- 判定は返ってきた順にすぐ使い、誘拐の確率 b を更新する。すでに使った判定より前の時刻の画像の判定が後から返ったら使わない（読めなかった回も使わない）
+- 判定は返ってきたらすぐ使い、誘拐の確率 b を更新する。前のリセット（か起動）の後に使った判定を画像の時刻順に並べ、「正常」が続いたときの値から計算し直して、最新の値に従う。すでに使った判定より前の時刻の画像の判定が後から返っても、時刻順の位置に入れて計算し直す（読めなかった回は使わない）
   - 予測：`b ← b + (1 − b)·q`（判定 1 回の間に誘拐される確率 q）
   - 更新：`b ← L·b / (L·b + L'·(1 − b))`（L・L' は `p_kid_given_kid`・`p_kid_given_normal` から）
-- b が `threshold` を超えたら
+- 最新の b が `threshold` を超えたら（計算し直す途中で超えていても、最新の値がしきい値以下ならリセットしない）
   - 段階 0 → 1：戻す先の判定（`anchor_mode`）の推定位置に、そこから今までの odom の差を足して `/initialpose` に送る
   - 段階 1・2 → 2：`/global_localization` を呼ぶ
   - その後 `hold_sec` 待ち、それまでの時刻の画像の判定は使わない。「正常」が `stage_reset_sec` 続いたら段階 0 に戻る

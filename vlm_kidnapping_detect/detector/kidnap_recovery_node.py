@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """/vlm_judgment から誘拐の確率を更新し、しきい値を超えたら MCL をリセットするノード（emcl2 は改造しない）。
 
-- 判定は返ってきた順にすぐ使う。すでに使った判定より前の時刻の画像の判定が後から返ったら、記録だけして使わない
-  （遅い応答 1 回で更新が止まらないようにするため）。読めなかった回も使わない
+- 判定は返ってきたらすぐ使う。前のリセット（か起動）の後に使った判定を画像の時刻順に並べ、
+  確率を「正常」が続いたときの値から計算し直して、最新の値に従う。
+  すでに使った判定より前の時刻の画像の判定が後から返っても、時刻順の位置に入れて計算し直す。読めなかった回は使わない
 - 更新：予測 b ← b + (1−b)·q → ベイズ更新（belief.py）
-- しきい値を超えたとき
+- 最新の値がしきい値を超えたとき（計算し直す途中で超えていても、最新の値がしきい値以下ならリセットしない）
   - 段階 0 → 1：戻す先の判定を選び（anchor_mode）、「そのときの推定位置 ⊕ そこから今までの odom の差」を /initialpose に送る
                  戻す先がなければ段階 2 へ
   - 段階 1・2 → 2：/global_localization（std_srvs/Empty）を呼ぶ
   - リセットの後は hold_sec 待つ（/kidnap_belief の holding=true の間、vlm_judge_node は送らない）
-    待ち終わるまでの時刻の画像の判定は使わない。確率は「正常」が続いたときの値に戻す
+    待ち終わるまでの時刻の画像の判定は使わない（dry run で待たないときも、リセットのときにいちばん新しかった画像までは使わない）。
+    確率は「正常」が続いたときの値に戻し、時刻順の履歴も空にする
   - 「正常」が stage_reset_sec 続いたら段階 0 に戻す
 - dry_run=true ならリセットは呼ばず、呼んだはずの内容を出すだけ（待ちもしない）
 - threshold・dry_run は動いている間に変えられる（RViz の検知パネル・ros2 param set）。変えたことは belief.jsonl に残す
@@ -43,7 +45,7 @@ from std_srvs.srv import Empty, Trigger  # noqa: E402
 from tf2_ros import Buffer, TransformException, TransformListener  # noqa: E402
 
 from belief import (ANCHOR_MODES, KIDNAPPED, NORMAL, BeliefFilter, Entry, Pose2D,  # noqa: E402
-                    corrected_pose, select_anchor)
+                    corrected_pose, insert_by_stamp, normal_since, recompute, select_anchor)
 from belief_plot import Point, Reset, draw_belief_plot  # noqa: E402
 from vlm_kidnapping_detect.msg import KidnapBelief, VlmJudgment  # noqa: E402
 
@@ -97,10 +99,11 @@ class KidnapRecoveryNode(Node):
         self.stage = 0
         self.holding = False
         self.hold_until = 0.0           # この時刻 [s] より前の画像の判定は使わない
-        self.last_stamp = 0.0           # 最後に更新に使った画像の時刻
-        self.history = []               # 最後のリセットの後に使った判定（Entry）
-        self.normal_since = None        # 「正常」が続き始めた画像の時刻
+        self.segment_after = -1.0       # リセット（手で戻すのも含む）のときにいちばん新しかった画像の時刻。これ以前の画像の判定は使わない
+        self.last_stamp = 0.0           # 更新に使った画像のうち、いちばん新しい時刻
+        self.history = []               # 最後のリセットの後に使った判定（Entry、画像の時刻順）
         self.plot_points = []           # (画像の時刻, 更新後の確率, 判定) … グラフ用。起動からすべて
+        self.plot_seg = 0               # plot_points のうち、最後のリセットの後の分が始まる位置（計算し直したら書き換える）
         self.plot_resets = []           # しきい値を超えて（誘拐と判断して）リセットを始めた時刻と種類
         self.plot_start = None          # グラフの横軸の 0（最初に時刻が取れたとき）
         self.plot_last = None
@@ -163,7 +166,8 @@ class KidnapRecoveryNode(Node):
         self.b = self.baseline
         self.stage = 0
         self.history = []
-        self.normal_since = None
+        self.plot_seg = len(self.plot_points)
+        self.segment_after = self.last_stamp
         self.plot_resets.append(Reset(now, 'manual', now))
         self.get_logger().info(f'[手で戻す] 誘拐の確率 {before:.3f} → {self.baseline:.3f}、段階 0 に戻した')
         self._log({'event': 'manual_reset', 'before': before, 'after': self.baseline})
@@ -191,46 +195,55 @@ class KidnapRecoveryNode(Node):
     def _process(self, msg):
         t = sec(msg.stamp)
         rec = {'id': msg.id, 'image_stamp': t, 'label': msg.label, 'latency_sec': round(msg.latency_sec, 2)}
-        if t < self.hold_until:
+        if t < self.hold_until or t <= self.segment_after:
             self.get_logger().info(f'[捨てる] #{msg.id}（画像の時刻 {t:.1f}）はリセット前・待ちの間の画像なので使わない'
                                    f'（判定：{msg.raw_verdict or "読めず"}）')
-            self._log({**rec, 'event': 'discarded_before_hold_end'})
+            why = 'discarded_before_hold_end' if t < self.hold_until else 'discarded_before_reset'
+            self._log({**rec, 'event': why})
             return
         if msg.label not in (NORMAL, KIDNAPPED):
             self.get_logger().info(f'[飛ばす] #{msg.id}（画像の時刻 {t:.1f}）は判定が読めなかったので使わない')
             self._log({**rec, 'event': 'skipped_no_label'})
             return
-        if t <= self.last_stamp:
-            self.get_logger().info(f'[無視] #{msg.id}（画像の時刻 {t:.1f}）は、もっと新しい画像（{self.last_stamp:.1f}）の判定を'
-                                   f'先に使ったので使わない（判定：{msg.raw_verdict}、{msg.latency_sec:.1f} 秒）')
-            self._log({**rec, 'event': 'ignored_older_than_used', 'last_used_stamp': self.last_stamp})
-            return
         before = self.b
-        prior, self.b = self.filter.step(self.b, msg.label)
-        self.last_stamp = t
+        late = t <= self.last_stamp     # もっと新しい画像の判定を先に使っていた
         pose_ok = msg.pose_valid
-        self.history.append(Entry(
-            msg.id, t, msg.label, prior, self.b,
-            Pose2D(msg.map_pose.x, msg.map_pose.y, msg.map_pose.theta) if pose_ok else None,
-            Pose2D(msg.odom_pose.x, msg.odom_pose.y, msg.odom_pose.theta) if pose_ok else None))
-        self.get_logger().info(f'[更新] #{msg.id} 画像の時刻 {t:.1f} 判定：{msg.raw_verdict} → '
-                               f'誘拐の確率 {before:.3f} → 予測 {prior:.3f} → {self.b:.3f}'
-                               f'（しきい値 {self.threshold:g}、段階 {self.stage}）')
-        self.plot_points.append(Point(t, self.b, msg.label))
-        self._log({**rec, 'event': 'update', 'before': before, 'prior': prior, 'posterior': self.b,
-                   'stage': self.stage})
-
-        if msg.label == NORMAL:
-            self.normal_since = t if self.normal_since is None else self.normal_since
-            if self.stage > 0 and t - self.normal_since >= self.stage_reset_sec:
-                self.get_logger().info(f'[段階] 「正常」が {t - self.normal_since:.0f} 秒続いたので段階 0 に戻す')
-                self._log({'id': msg.id, 'event': 'stage_reset', 'from': self.stage})
-                self.stage = 0
+        entry = Entry(msg.id, t, msg.label, 0.0, 0.0,
+                      Pose2D(msg.map_pose.x, msg.map_pose.y, msg.map_pose.theta) if pose_ok else None,
+                      Pose2D(msg.odom_pose.x, msg.odom_pose.y, msg.odom_pose.theta) if pose_ok else None)
+        history, i = insert_by_stamp(self.history, entry)
+        self.history = recompute(self.filter, self.baseline, history)
+        self.b = self.history[-1].posterior
+        self.last_stamp = max(self.last_stamp, t)
+        own = self.history[i]
+        self.plot_points[self.plot_seg:] = [Point(e.stamp, e.posterior, e.label) for e in self.history]
+        if late:
+            self.get_logger().info(f'[遅れて届いた] #{msg.id} 画像の時刻 {t:.1f} 判定：{msg.raw_verdict}'
+                                   f'（{msg.latency_sec:.1f} 秒）。もっと新しい画像（{self.last_stamp:.1f}）の判定を先に使ったので、'
+                                   f'時刻順に並べて計算し直す：誘拐の確率 {before:.3f} → {self.b:.3f}'
+                                   f'（しきい値 {self.threshold:g}、段階 {self.stage}）')
         else:
-            self.normal_since = None
+            self.get_logger().info(f'[更新] #{msg.id} 画像の時刻 {t:.1f} 判定：{msg.raw_verdict} → '
+                                   f'誘拐の確率 {before:.3f} → 予測 {own.prior:.3f} → {self.b:.3f}'
+                                   f'（しきい値 {self.threshold:g}、段階 {self.stage}）')
+        # before・posterior は「そのときの最新の値」（届く前・計算し直した後）。prior・own_posterior はこの判定の位置での値
+        log = {**rec, 'event': 'update', 'late': late, 'before': before, 'prior': own.prior,
+               'own_posterior': own.posterior, 'posterior': self.b, 'stage': self.stage}
+        if late:
+            log.update(last_used_stamp=self.last_stamp,
+                       recomputed=[{'id': e.id, 'image_stamp': e.stamp, 'label': e.label, 'posterior': e.posterior}
+                                   for e in self.history])
+        self._log(log)
+
+        newest = self.history[-1].stamp
+        since = normal_since(self.history)
+        if self.stage > 0 and since is not None and newest - since >= self.stage_reset_sec:
+            self.get_logger().info(f'[段階] 「正常」が {newest - since:.0f} 秒続いたので段階 0 に戻す')
+            self._log({'id': msg.id, 'event': 'stage_reset', 'from': self.stage})
+            self.stage = 0
 
         if self.b > self.threshold:
-            self._reset(msg.id, t)
+            self._reset(msg.id, newest)     # グラフの縦線は、時刻順でいちばん新しい画像の時刻に引く
 
     # ---------------------------------------------------------------- リセット
     def _odom_now(self):
@@ -279,7 +292,8 @@ class KidnapRecoveryNode(Node):
                                       dry_run=self.dry_run))
         self.b = self.baseline
         self.history = []
-        self.normal_since = None
+        self.plot_seg = len(self.plot_points)
+        self.segment_after = self.last_stamp
         if not self.dry_run:
             self.holding = True
             self.hold_until = self._now() + self.hold_sec
