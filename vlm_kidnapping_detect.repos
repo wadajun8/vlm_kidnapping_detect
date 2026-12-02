@@ -1,0 +1,33 @@
+# vlm_kidnapping_detect を sim で動かすのに要るパッケージ（このパッケージ自身は含まない）
+# 使い方は docs/setup.md。version はブランチ名ではなくコミットで固定している（再現のため）
+#
+#   cd ~/vlm_ws
+#   vcs import src < src/vlm_kidnapping_detect/vlm_kidnapping_detect.repos
+#
+# raspicat_slam_navigation だけはフォーク（sim の launch・emcl2_quiet を足した vlm_kidnapping_detect ブランチ）。
+# ほかは CIT-Autonomous-Robot-Lab の公開版のまま。Nav2・amcl・Gazebo は apt（rosdep）で入れる
+repositories:
+  raspicat_slam_navigation:
+    type: git
+    url: https://github.com/wadajun8/raspicat_slam_navigation.git
+    version: 728a82a26060c51dc67be25cc35f8ab069c60aa2
+  raspicat_sim:
+    type: git
+    url: https://github.com/CIT-Autonomous-Robot-Lab/raspicat_sim.git
+    version: 03a9a15c826e7e108e940a8912480ecd6f38bb30
+  raspicat_ros:
+    type: git
+    url: https://github.com/CIT-Autonomous-Robot-Lab/raspicat_ros.git
+    version: 0d5c8fba06a07720a0de8020b5e56695ffdcc846
+  raspicat_description:
+    type: git
+    url: https://github.com/CIT-Autonomous-Robot-Lab/raspicat_description.git
+    version: 352e7e3fb8d65d71916c64c0bfc2cdd2bc0945e4
+  raspimouse2:
+    type: git
+    url: https://github.com/CIT-Autonomous-Robot-Lab/raspimouse2.git
+    version: 2bac95b37d32ea28e8db5c83e2b70b8c46f14d79
+  emcl2_ros2:
+    type: git
+    url: https://github.com/CIT-Autonomous-Robot-Lab/emcl2_ros2.git
+    version: feb789a56adc78e3a0a1d8f3ff44a0bfcb2570d5

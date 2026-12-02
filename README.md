@@ -1,12 +1,38 @@
 # vlm_kidnapping_detect
 
-VLMを用いて誘拐ロボット問題を検知するROS2パッケージ。
-現時点では以下の機能が実装されています。
+移動ロボットの「誘拐」（自己位置推定が本当の位置とずれたまま気づかない状態）を、VLM（画像を読める大規模言語モデル。ここでは Claude）に見つけさせ、自己位置推定をリセットする ROS 2 パッケージです。
 
-- マップ・自己位置・LiDARを重畳した画像のパブリッシュ（`superposition`）
-- USBカメラ画像のパブリッシュ（`camera_server`）
-- カスタムサービスを利用した重畳画像・カメラ画像の連続保存
-- 重畳画像を VLM（Claude）に判定させ、誘拐と判断したら MCL をリセットする（`vlm_judge_node`・`kidnap_recovery_node`）
+地図・推定位置の候補（パーティクル）・LiDAR の点を 1 枚の画像に重ね、「点が地図の壁と合っているか」を VLM に判定させます。判定は確率にまとめ、しきい値を超えたら自己位置推定をリセットします。
+
+```mermaid
+flowchart LR
+  sim["ロボット / Gazebo<br/>LiDAR・オドメトリ"] --> mcl["自己位置推定<br/>emcl2 / amcl"]
+  mcl --> sp["重畳画像<br/>地図＋パーティクル＋LiDAR"]
+  sp --> vlm["VLM（Claude）<br/>正常 / 誘拐状態"]
+  vlm --> bel["誘拐の確率<br/>（ベイズ更新）"]
+  bel -- "しきい値を超えたら" --> reset["リセット<br/>/initialpose → 全域"]
+  reset --> mcl
+```
+
+## 試してみる
+
+**→ [docs/setup.md](docs/setup.md)**：Ubuntu 22.04・ROS 2 Humble の PC で、シミュレータの中で誘拐を起こし、検知・リセットするまでの手順です。API の鍵がなくても、シミュレータと誘拐の起こし方までは試せます。
+
+| 文書 | 内容 | 向いている人 |
+| --- | --- | --- |
+| [docs/setup.md](docs/setup.md) | 環境をそろえて sim で動かすまで。何を固定しているか（再現のため） | 初めての人・再現したい研究者 |
+| [docs/launch_guide.md](docs/launch_guide.md) | `make` のコマンド、sim・実機での起動の手順、トラブルシューティング | 動かしたことがある人・実機の人 |
+| この README の下の節 | ノード・パラメータ・トピック・確率の計算・リセットの段階 | 中身を知りたい・変えたい人 |
+
+## 研究で使う人へ
+
+- 手法の流れ
+  1. `superposition`：地図に、直近 5 回分のパーティクルと最新の LiDAR の点を重ねた画像を 1 秒ごとに作る
+  2. `vlm_judge_node`：その画像を一定の間隔（既定 5 秒）で Claude に送り、「正常／誘拐状態」の 2 択で答えさせる。応答を待たずに並列に送り、返った順に使う
+  3. `kidnap_recovery_node`：判定を 2 状態（正常／誘拐）のベイズフィルタで確率にまとめる（予測で「その間に誘拐されたかもしれない」分を足し、判定の尤度で更新）。しきい値を超えたら、まず「最後に正常だった位置＋オドメトリの差」に `/initialpose`、それでもだめなら全域リセット
+- emcl2・amcl 自体には手を入れず、トピックとサービスだけでつないでいます（どちらでも動きます）
+- 再現に固定しているもの（パッケージの版・モデル・プロンプト・パラメータ）と記録の残り方、作者の数値と比べるにはまだ足りないものは [docs/setup.md の 10「研究で使う人へ」](docs/setup.md#10-研究で使う人へ) にまとめています
+- VLM の応答は同じ入力でも毎回同じとは限りません。API の料金がかかります
 
 ## ノード一覧
 
@@ -14,12 +40,15 @@ VLMを用いて誘拐ロボット問題を検知するROS2パッケージ。
 | --- | --- | --- |
 | `superposition` | `superposition` / `superposition_node` | 地図・パーティクル・LiDARを重畳した画像を配信し、保存サービスを提供 |
 | `camera_server` | `camera_publisher` / `camera_server_node` | USBカメラの画像を `/camera/color/image_raw` へ配信 |
-| `vlm_judge_node` | `vlm_judge_node` | 重畳画像を一定の間隔で Claude に送り、「正常／誘拐状態」を `/vlm_judgment` へ配信 |
-| `kidnap_recovery_node` | `kidnap_recovery_node` | 判定から誘拐の確率を更新し、しきい値を超えたら `/initialpose`・`/global_localization` でリセット。確率のグラフを `/kidnap_belief_plot`（Image）に出す |
+| `vlm_judge_node` | `vlm_judge_node` | 重畳画像を一定の間隔で Claude に送り、「正常／誘拐状態」を `/vlm_judgment` へ配信。起動したときは停止中で、RViz の検知パネルの「開始」（`enabled`）で送り始める |
+| `kidnap_recovery_node` | `kidnap_recovery_node` | 判定から誘拐の確率を更新し、しきい値を超えたら `/initialpose`・`/global_localization` でリセット。確率のグラフを `/kidnap_belief_plot`（Image）に出す。`~/reset_belief` で確率を初期値に戻す |
 | `emcl2_log_relay` | `emcl2_log_relay` | emcl2 のログファイルから WARN 以上の行だけをターミナルに出し直す（bringup で `emcl2_quiet:=true` のとき） |
 | `sim_motor_keeper` | `sim_motor_keeper` | sim で 1 分ごとに `/motor_power`（`data: true`）を呼び、モーターを入れておく（bringup の sim のとき） |
+| `sim_teleporter` | `sim_teleporter` | sim で、RViz の「Teleport」ツール（`rviz_plugins/`）が出す `/teleport_pose` の位置に、Gazebo のロボットを運ぶ（bringup の sim のとき） |
 
-## クイックスタート
+## 重畳画像だけを使う（superposition・camera_server）
+
+検知・リセットまで動かすときは [docs/setup.md](docs/setup.md) を見てください。この節は、重畳画像を作るノードだけを単独で使うときの説明です。
 
 ```bash
 colcon build --packages-select vlm_kidnapping_detect
@@ -237,6 +266,8 @@ flowchart TB
 
 応答の時間はばらつく（数秒〜100 秒）ので、待たずに返った順に使います。すでに使った判定より前の時刻の画像の判定が後から返ったら、記録だけして使いません。
 
+応答が `timeout_sec`（既定 60 秒）を超えた回は、`max_retries`（既定 2 回）まで送り直し、それでも返らなければ失敗として使いません。答えが読めなかった回も使いません。そのため、確率の予測（q）は「時間あたり」ではなく「使えた判定 1 回あたり」に掛かります。
+
 ```mermaid
 sequenceDiagram
   participant J as vlm_judge_node
@@ -305,15 +336,17 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
 | --- | --- | --- |
 | `robot` | `sim` | `sim` か `real` |
 | `localizer` | `emcl2` | `emcl2` か `amcl`。検知のノードにも渡り、全域リセットの service が変わる |
-| `gui` | `false` | sim のとき Gazebo の画面（gzclient）も開く |
-| `use_rviz` | `true` | rviz を開く（sim・real とも。設定は `config/rviz/vlm_detector.rviz`＝`nav2.rviz` に誘拐の確率のグラフを足したもの）。2D Pose Estimate で初期位置、Nav2 Goal でゴール、Navigation 2 パネルの Waypoint モードでチェックポイントを置ける |
+| `gui` | `false` | sim のとき Gazebo の画面（gzclient）も開く（Makefile の `make sim` などでは `GUI=true` が既定）。最初の視点は重畳画像と同じく、地図全体を真上から（地図の +y が上） |
+| `use_rviz` | `true` | rviz を開く（sim・real とも。設定は `config/rviz/vlm_detector.rviz`＝`nav2.rviz` に誘拐の確率のグラフと「Teleport」ツールを足したもの）。2D Pose Estimate で初期位置、Nav2 Goal でゴール、Navigation 2 パネルの Waypoint モードでチェックポイントを置ける。sim では「Teleport」（ショートカット t、このパッケージの `rviz_plugins/`）で置いた位置に、`sim_teleporter` が Gazebo のロボットを運ぶ（体ごと運ばれる誘拐） |
 | `emcl2_quiet` | `true` | emcl2 のとき、emcl2 のログ（ALPHA・RESET・「10 10」など）をターミナルに出さず、`emcl2_log_relay` がログファイルから WARN 以上の行だけを出し直す。`false` なら今までどおり全部出す（下の「emcl2 のログ」） |
 | `motor_keeper` | `true` | sim のとき、`sim_motor_keeper` が 1 分ごとに `/motor_power`（`data: true`）を呼ぶ。sim のドライバは cmd_vel が 60 秒来ないとモーターを切るため。実機では起動しない |
 | `nav2_launch` | 空 | real だけ。`raspicat_navigation/launch/` の中のファイル名。空なら emcl2 は `real_nav2_emcl2.launch.py`、amcl は `amcl_raspciat_nav2.launch.py`（綴りは実際のファイル名のまま） |
 | `map` | 空 | real だけ・**必須**。地図の yaml の絶対パス |
 | `params_file` | 空 | real だけ。nav2・emcl2 のパラメータの yaml。空ならナビの launch の既定（`emcl2_nav2.param.yaml`。初期位置・パーティクル数は津田沼向けなので、自分の場所のものを渡す） |
 | `video_device` | 空 | real で `use_camera:=true` のとき。カメラのデバイス。空なら `config/camera_server.yaml` の値 |
-| `dry_run` | `false` | true ならリセットを呼ばない（判定と確率だけ） |
+| `use_vlm` | `true` | false なら検知の 2 つのノード（`vlm_judge_node`・`kidnap_recovery_node`）を起動しない。API に送らずに sim・実機・superposition・rviz だけ動かす（Makefile の `make sim.novlm`・`make real.novlm`、または `VLM=false`） |
+| `detect_on_start` | `false` | true なら起動したらすぐ API に送り始める。false なら RViz の検知パネルの「開始」を待つ |
+| `dry_run` | `false` | true ならリセットを呼ばない（判定と確率だけ）。しきい値を超えたときの確率の扱い（初期値に戻す・段階を進める）はリセットありと同じで、待つこと（`hold_sec`）だけしない |
 | `use_camera` | `false` | カメラ画像も VLM に送るか。real では true のときだけ camera_server を起動する（false ならカメラがつながっていなくてよい） |
 | `interval_sec` | `5.0` | 判定の間隔 [s] |
 | `model` | `claude-opus-5-5` | モデル名 |
@@ -327,7 +360,7 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
   - 赤い横線：しきい値
   - 紫の太い縦線と「KIDNAPPED -> RESET (initialpose / global_localization / dry run)」：しきい値を超えて誘拐と判断し、リセットを始めた時刻。その後の薄い紫の帯はリセット後の待ち（hold_sec）
 - Ctrl+C で止めると、次が出ます
-  - `vlm_judge_node`：この回の API の合計（判定の回数、入力・出力のトークン数、金額の目安 [USD]）。`judge/usage_total.json` にも残す。金額は `config/vlm_detector.yaml` の `price_input_per_mtok`・`price_output_per_mtok`（既定は claude-opus-5-5 の $4・$20 / 100 万トークン）で計算。model を変えたら直す。止めたときに応答を待っていた分は入らない
+  - `vlm_judge_node`：この回の API の合計（判定の回数、入力・出力のトークン数、金額の目安 [USD]）。`judge/usage_total.json` にも残す。金額は `config/vlm_detector.yaml` の `prices`（モデルごとの入力・出力の料金 / 100 万トークン）で、送ったときのモデルごとに計算する。止めたときに応答を待っている判定があれば、届くまで最大 25 秒待ってから出す（それでも届かなかった分は入らない。launch はこのノードにだけ 30 秒待ってから SIGTERM を送る）
   - `kidnap_recovery_node`：起動からすべての確率のグラフを `recovery/belief.png` に保存し、そのパスを出す
 
 #### emcl2 のログ
@@ -400,7 +433,7 @@ v4l2-ctl --list-devices       # カメラごとのデバイスの一覧
 pip install anthropic
 export ANTHROPIC_API_KEY=<your-key>
 
-# Claude Cloudflare Worker 経由で使う（作者の環境）
+# Claude Cloudflare Worker 経由で使う
 export WORKER_URL=https://<your-worker>
 export APP_ACCESS_TOKEN=<token>
 ```
@@ -412,12 +445,11 @@ export APP_ACCESS_TOKEN=<token>
 
 ### 他の PC で動かすとき
 
-- 依存するパッケージ
-  - `raspicat_navigation`：fork の [wadajun8/raspicat_slam_navigation](https://github.com/wadajun8/raspicat_slam_navigation) の `vlm_kidnapping_detect` ブランチ。`sim_nav2_emcl2.launch.py`・`sim_nav2.launch.py`・`real_nav2_emcl2.launch.py`・`amcl_raspciat_nav2.launch.py` は、本家（CIT-Autonomous-Robot-Lab/raspicat_slam_navigation の `ros2`）にはありません
-  - `emcl2`：作者の環境では [ryuichiueda/emcl2_ros2](https://github.com/ryuichiueda/emcl2_ros2) に手を入れたもの（map→odom の計算を変更）を使っています。上流版で同じように動くかは確かめていません
-  - `raspicat_gazebo`（sim のとき）：[rt-net/raspicat_sim](https://github.com/rt-net/raspicat_sim)
-  - `raspicat_description`・nav2・`gazebo_ros` など
-- 取得とビルド：上のリポジトリをワークスペースの `src/` に clone し、`rosdep install --from-paths src -i -y`・`colcon build` をします
+- 依存するパッケージは [vlm_kidnapping_detect.repos](vlm_kidnapping_detect.repos) にコミットで固定して並べてあります。取得とビルドの手順は [docs/setup.md](docs/setup.md)（`vcs import`・`rosdep install`・`colcon build`）
+  - `raspicat_navigation`：fork の [wadajun8/raspicat_slam_navigation](https://github.com/wadajun8/raspicat_slam_navigation)（`vlm_kidnapping_detect` ブランチ）。`sim_nav2_emcl2.launch.py`・`sim_nav2.launch.py`・`real_nav2_emcl2.launch.py`・`amcl_raspciat_nav2.launch.py` と `emcl2_quiet` 引数は、本家（CIT-Autonomous-Robot-Lab/raspicat_slam_navigation の `ros2`）にはありません
+  - `emcl2`：[CIT-Autonomous-Robot-Lab/emcl2_ros2](https://github.com/CIT-Autonomous-Robot-Lab/emcl2_ros2)（公開版）。作者の実験では手を入れた版（map→odom の計算の変更など）を使っています
+  - `raspicat_gazebo`（sim のとき）・`raspicat`・`raspicat_description`・`raspimouse_msgs`：CIT-Autonomous-Robot-Lab の公開版
+  - Nav2・amcl・`gazebo_ros` などは apt（rosdep）
 - 名前が違うときに変えるところ
   - 実機のナビの launch・地図・パラメータ・カメラ：`nav2_launch:=`・`map:=`・`params_file:=`・`video_device:=`
   - sim の world・URDF・ナビの launch：`data_collection/launch/sim_collection.launch.py` の中で名前を指定しています
@@ -431,7 +463,8 @@ sim や実機を別に起動してあるときは、検知の 2 つのノード�
 # API の環境変数（上の「API の設定」）を設定した端末で
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py                 # リセットあり
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py dry_run:=true   # 判定と確率だけ（リセットしない）
-ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-4-5
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py use_camera:=true interval_sec:=2.0 model:=claude-haiku-5-5
+ros2 launch vlm_kidnapping_detect vlm_detector.launch.py detect_on_start:=true  # RViz を使わず、起動したらすぐ送る
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py localizer:=amcl     # amcl のとき（全域リセットは /reinitialize_global_localization）
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_time:=false   # 実機で、API に直接
 ```
@@ -442,8 +475,10 @@ ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_
 
 - `interval_sec`（既定 5 秒）ごとに、最新の重畳画像（`use_camera` のときはカメラ画像も）を並列に送る
 - 送る瞬間に、画像の時刻の `map→base_footprint`（推定位置）と `odom→base_footprint` を TF から控え、判定と一緒に出す
-- プロンプトは `prompts/v2_overlay.md`・`prompts/v2_overlay_camera.md`（`prompt_file` で変えられる）
+- `enabled` が false のあいだは送らない（既定 false。起動したときは停止中）
+- プロンプトは `prompts/v3_overlay.md`・`prompts/v3_overlay_camera.md`。重ねる回数・間隔・色の並びの所が穴になっていて、`/superposition_node` の `snapshot_count`・`capture_interval_sec` を読んで（`/parameter_events` で変化も追う）送るたびに埋める。既定（5 回分・1 秒ごと）なら v2（`prompts/v2_overlay*.md`）と同じ文。値が変わったら、変わる前の時刻の重畳画像は送らない。`prompt_file` を指定すると、その文をそのまま送る
 - `/kidnap_belief` の `holding` が true のあいだ（リセット後に待っているあいだ）は送らない
+- 動いている間に変えられるパラメータ：`enabled`・`interval_sec`・`use_camera`・`model`（ほかは起動のときだけ。変えようとすると断る）。変えたことは `judgments.jsonl` に `{"event": "param", ...}` として残す
 
 ### kidnap_recovery_node
 
@@ -455,6 +490,21 @@ ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_
   - 段階 1・2 → 2：`/global_localization` を呼ぶ
   - その後 `hold_sec` 待ち、それまでの時刻の画像の判定は使わない。「正常」が `stage_reset_sec` 続いたら段階 0 に戻る
 - `anchor_mode`：`last_normal`（最後に「正常」と答えた画像、既定）／`last_below_baseline`／`last_below_threshold`
+- 動いている間に変えられるパラメータ：`threshold`・`dry_run`。サービス `~/reset_belief`（`std_srvs/Trigger`）で、確率を「正常」が続いたときの値に、段階を 0 に、履歴を空に戻す（グラフに灰色の縦線）
+
+### 検知パネル（RViz、Kidnap detector）
+
+`rviz_plugins/detector_panel.cpp`。各ノードのパラメータを書き換えるだけなので、`ros2 param set` でも同じことができます。
+
+| パネルの項目 | 書き換えるもの |
+| --- | --- |
+| 開始／停止 | `/vlm_judge_node` の `enabled` |
+| API を呼ぶ間隔・モデル・カメラ画像も送る | `/vlm_judge_node` の `interval_sec`・`model`・`use_camera` |
+| 重ねる回数・重ねる間隔 | `/superposition_node` の `snapshot_count`・`capture_interval_sec`（変えると履歴を空にし、たまるまで配信しない） |
+| しきい値・しきい値を超えたらリセットする | `/kidnap_recovery_node` の `threshold`・`dry_run` |
+| 確率を初期値に戻す | `/kidnap_recovery_node/reset_belief` |
+
+パネルの上には、今の状態と `/kidnap_belief`（確率・段階・待っているか）を出します。検知のノードが動いていない（`make sim.novlm` など）ときは、入力欄を使えなくします。
 
 ### メッセージ
 
@@ -574,21 +624,11 @@ USBカメラ（V4L2）の画像を 10Hz で `/camera/color/image_raw`（bgr8）�
   パーティクルと区別するため世代カラーではなく `laser_point_color` の固定色を使う
 * **自己位置マーカー**: LiDAR点群より前面に表示。新しいものほど半径が大きく、向きを矢印で表示
 
-### 依存パッケージ（主なもの）
+### 依存パッケージ
 
-```xml
-<depend>rclpy</depend>
-<depend>nav2_msgs</depend>
-<depend>geometry_msgs</depend>
-<depend>sensor_msgs</depend>
-<depend>nav_msgs</depend>
-<depend>cv_bridge</depend>
-<buildtool_depend>ament_cmake</buildtool_depend>
-<buildtool_depend>ament_cmake_python</buildtool_depend>
-<buildtool_depend>rosidl_default_generators</buildtool_depend>
-<exec_depend>rosidl_default_runtime</exec_depend>
-
-```
+- ROS のパッケージは `package.xml` に書いてあり、`rosdep install` で入ります。ワークスペースにそろえるほかのリポジトリは [vlm_kidnapping_detect.repos](vlm_kidnapping_detect.repos)
+- Python：`anthropic`（Claude の API に直接送るときだけ。`pip install anthropic`）。`requests`・`numpy`・`opencv`・`yaml` は ROS と rosdep で入ります
+- RViz のツール「Teleport」（`rviz_plugins/`）は C++ で、`rviz_common`・`rviz_default_plugins`・`pluginlib`・Qt5 を使います
 
 ## ライセンス
 
