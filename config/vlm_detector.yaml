@@ -27,9 +27,10 @@ vlm_judge_node:
     map_frame: map
     odom_frame: odom
     base_frame: base_footprint
-    # Ctrl+C で止めたときに出す金額の目安 [USD / 100 万トークン]。"モデル:入力:出力"（Anthropic の API の料金、2026/11 時点）
-    # （思考のトークンは出力に含まれる。キャッシュのトークンは金額に入れない。Haiku 5.5 は入力 10 万トークンまでの料金）
-    prices: ["claude-opus-5-5:4.0:20.0", "claude-sonnet-5-5:2.0:10.0", "claude-haiku-5-5:0.1:0.5"]
+    # Ctrl+C で止めたときに出す金額の目安 [USD / 100 万トークン]。"モデル:入力:出力:キャッシュの読み"（Anthropic の API の料金、2026/11 時点）
+    # （思考のトークンは出力に含まれる。キャッシュの書き込みは入力の 1.25 倍（保持 1 時間は 2 倍）で数える。
+    #   キャッシュの読みを省くと入力の 0.1 倍。Haiku 5.5 は入力 10 万トークンまでの料金）
+    prices: ["claude-opus-5-5:4.0:20.0:0.2", "claude-sonnet-5-5:2.0:10.0:0.1", "claude-haiku-5-5:0.1:0.5:0.01"]
 
 kidnap_recovery_node:
   ros__parameters:

@@ -360,7 +360,7 @@ sim か実機の一式と、検知の 2 つのノードを 1 回で起動しま�
   - 赤い横線：しきい値
   - 紫の太い縦線と「KIDNAPPED -> RESET (initialpose / global_localization / dry run)」：しきい値を超えて誘拐と判断し、リセットを始めた時刻。その後の薄い紫の帯はリセット後の待ち（hold_sec）
 - Ctrl+C で止めると、次が出ます
-  - `vlm_judge_node`：この回の API の合計（判定の回数、入力・出力のトークン数、金額の目安 [USD]）。`judge/usage_total.json` にも残す。金額は `config/vlm_detector.yaml` の `prices`（モデルごとの入力・出力の料金 / 100 万トークン）で、送ったときのモデルごとに計算する。止めたときに応答を待っている判定があれば、届くまで最大 25 秒待ってから出す（それでも届かなかった分は入らない。launch はこのノードにだけ 30 秒待ってから SIGTERM を送る）
+  - `vlm_judge_node`：この回の API の合計（判定の回数、入力・出力のトークン数、金額の目安 [USD]）。`judge/usage_total.json` にも残す。金額は `config/vlm_detector.yaml` の `prices`（モデルごとの入力・出力・キャッシュの読みの料金 / 100 万トークン）で、送ったときのモデルごとに計算する。キャッシュの書き込みは入力の料金の 1.25 倍（保持 1 時間は 2 倍）で入れる。止めたときに応答を待っている判定があれば、届くまで最大 25 秒待ってから出す（それでも届かなかった分は入らない。launch はこのノードにだけ 30 秒待ってから SIGTERM を送る）
   - `kidnap_recovery_node`：起動からすべての確率のグラフを `recovery/belief.png` に保存し、そのパスを出す
 
 #### emcl2 のログ
@@ -469,7 +469,7 @@ ros2 launch vlm_kidnapping_detect vlm_detector.launch.py localizer:=amcl     # a
 ros2 launch vlm_kidnapping_detect vlm_detector.launch.py api:=anthropic use_sim_time:=false   # 実機で、API に直接
 ```
 
-パラメータの既定値は `config/vlm_detector.yaml` にあります。記録は `~/.ros/vlm_detector/<起動した日時>/` の `judge/`（judgments.jsonl・送った画像・応答）と `recovery/`（belief.jsonl）に残ります。
+パラメータの既定値は `config/vlm_detector.yaml` にあります。記録は `~/.ros/vlm_detector/<起動した日時>/` の `judge/`（judgments.jsonl・送った画像・応答・止めたときの API の合計と金額の目安 usage_total.json）と `recovery/`（belief.jsonl）に残ります。
 
 ### vlm_judge_node
 

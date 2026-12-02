@@ -54,19 +54,37 @@ from worker_client import VERDICTS, make_client, parse_verdict  # noqa: E402
 
 JUDGMENT_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
 USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
-# 金額の目安 [USD / 100 万トークン]（入力, 出力）。Anthropic の API の料金（2026/11 時点）。
-# config/vlm_detector.yaml の prices（"モデル:入力:出力"）で上書きできる。Haiku 5.5 は入力 10 万トークンまでの料金
-DEFAULT_PRICES = ['claude-opus-5-5:4.0:20.0', 'claude-sonnet-5-5:2.0:10.0', 'claude-haiku-5-5:0.1:0.5']
+MODEL_USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                    'cache_write_5m_tokens', 'cache_write_1h_tokens')
+# 金額の目安 [USD / 100 万トークン]（入力, 出力, キャッシュの読み）。Anthropic の API の料金（2026/11 時点）。
+# config/vlm_detector.yaml の prices（"モデル:入力:出力:キャッシュの読み"）で上書きできる。Haiku 5.5 は入力 10 万トークンまでの料金
+DEFAULT_PRICES = ['claude-opus-5-5:4.0:20.0:0.2', 'claude-sonnet-5-5:2.0:10.0:0.1', 'claude-haiku-5-5:0.1:0.5:0.01']
+# キャッシュの書き込みは入力の料金の何倍か（保持 5 分・1 時間）。キャッシュの読みを書かないときは入力の 0.1 倍にする
+CACHE_WRITE_5M = 1.25
+CACHE_WRITE_1H = 2.0
+CACHE_READ_DEFAULT = 0.1
 SUPERPOSITION_PARAMS = ('snapshot_count', 'capture_interval_sec')
 
 
 def parse_prices(items) -> dict:
-    """["model:in:out", ...] → {model: (in, out)}。"""
+    """["model:in:out:cache_read", ...] → {model: (in, out, cache_read)}。cache_read は省略できる（入力の 0.1 倍）。"""
     prices = {}
     for item in items:
-        model, price_in, price_out = item.rsplit(':', 2)
-        prices[model] = (float(price_in), float(price_out))
+        model, *nums = item.split(':')
+        if len(nums) == 2:
+            nums.append(float(nums[0]) * CACHE_READ_DEFAULT)
+        if len(nums) != 3:
+            raise ValueError(f'prices の書き方が違う（"モデル:入力:出力:キャッシュの読み"）：{item}')
+        prices[model] = tuple(float(x) for x in nums)
     return prices
+
+
+def cache_writes(u: dict) -> tuple:
+    """usage からキャッシュの書き込みのトークン数を（保持 5 分, 1 時間）で返す。内訳がなければ 5 分とみなす。"""
+    detail = u.get('cache_creation') or {}
+    if detail:
+        return detail.get('ephemeral_5m_input_tokens') or 0, detail.get('ephemeral_1h_input_tokens') or 0
+    return u.get('cache_creation_input_tokens') or 0, 0
 
 
 def yaw_of(q):
@@ -144,7 +162,7 @@ class VlmJudgeNode(Node):
         self.next_id = 0
         self.usage_total = {'sent': 0, 'responses': 0, 'failed': 0, 'input_tokens': 0, 'output_tokens': 0,
                             'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
-        self.usage_by_model = {}        # モデル → {'input_tokens', 'output_tokens'}（金額の目安に使う）
+        self.usage_by_model = {}        # モデル → 入力・出力・キャッシュの読み・書き（5 分・1 時間）のトークン数（金額の目安に使う）
 
         self.tf_buffer = Buffer(cache_time=Duration(seconds=30))
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -391,9 +409,13 @@ class VlmJudgeNode(Node):
                 self.usage_total['responses'] += 1
                 for k in USAGE_KEYS:
                     self.usage_total[k] += u.get(k) or 0
-                per = self.usage_by_model.setdefault(model, {'input_tokens': 0, 'output_tokens': 0})
+                per = self.usage_by_model.setdefault(model, dict.fromkeys(MODEL_USAGE_KEYS, 0))
+                w5, w1 = cache_writes(u)
                 per['input_tokens'] += u.get('input_tokens') or 0
                 per['output_tokens'] += u.get('output_tokens') or 0
+                per['cache_read_input_tokens'] += u.get('cache_read_input_tokens') or 0
+                per['cache_write_5m_tokens'] += w5
+                per['cache_write_1h_tokens'] += w1
             rec.update(response_model=res.get('model'), stop_reason=res.get('stop_reason'), usage=u,
                        verdict=verdict, response=f'{stem}.md')
             line = (f'[受信] #{j.id} 画像の時刻 {t_img:.1f} → 判定：{verdict or "読めず"}'
@@ -444,23 +466,29 @@ class VlmJudgeNode(Node):
 
 
 def usage_lines(total: dict, pending: int, by_model: dict, prices: dict):
-    """API の合計を出す行と、金額の目安 [USD] を返す（モデルごとの料金で足す。キャッシュのトークンは入れない）。"""
+    """API の合計を出す行と、金額の目安 [USD] を返す（モデルごとの料金で足す。キャッシュの読み・書きも入れる）。"""
     lines = [f'[API の合計] 判定 {total["sent"]} 回（応答 {total["responses"]}・失敗 {total["failed"]}・'
              f'待ちきれなかった {pending} 件は含まない）',
              f'  入力 {total["input_tokens"]:,} トークン・出力 {total["output_tokens"]:,} トークン']
     cache = (total['cache_read_input_tokens'], total['cache_creation_input_tokens'])
     if any(cache):
-        lines.append(f'  キャッシュ 読み {cache[0]:,}・書き {cache[1]:,} トークン（金額には入れていない）')
+        lines.append(f'  キャッシュ 読み {cache[0]:,}・書き {cache[1]:,} トークン')
     cost = 0.0
     for model, u in by_model.items():
         if model not in prices:
             lines.append(f'  {model}：料金が prices にないので金額に入れていない')
             continue
-        price_in, price_out = prices[model]
-        c = (u['input_tokens'] * price_in + u['output_tokens'] * price_out) / 1e6
+        price_in, price_out, price_read = prices[model]
+        read = u.get('cache_read_input_tokens', 0)
+        w5, w1 = u.get('cache_write_5m_tokens', 0), u.get('cache_write_1h_tokens', 0)
+        c = (u['input_tokens'] * price_in + u['output_tokens'] * price_out + read * price_read
+             + w5 * price_in * CACHE_WRITE_5M + w1 * price_in * CACHE_WRITE_1H) / 1e6
         cost += c
-        lines.append(f'  {model}：入力 {u["input_tokens"]:,}・出力 {u["output_tokens"]:,} トークン → 約 ${c:.2f}'
-                     f'（入力 ${price_in:g}/100 万・出力 ${price_out:g}/100 万）')
+        text = f'  {model}：入力 {u["input_tokens"]:,}・出力 {u["output_tokens"]:,}'
+        if read or w5 or w1:
+            text += f'・キャッシュ 読み {read:,}・書き {w5 + w1:,}'
+        lines.append(f'{text} トークン → 約 ${c:.2f}（入力 ${price_in:g}/100 万・出力 ${price_out:g}/100 万・'
+                     f'キャッシュ 読み ${price_read:g}/100 万・書き 入力の {CACHE_WRITE_5M:g} 倍（1 時間は {CACHE_WRITE_1H:g} 倍））')
     lines.append(f'  合計 約 ${cost:.2f}')
     return lines, cost
 
