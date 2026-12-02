@@ -7,7 +7,7 @@ import numpy as np
 HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, '..', 'vlm_kidnapping_detect', 'detector'))
 
-from belief_plot import (MARGIN_B, MARGIN_L, MARGIN_R, MARGIN_T,  # noqa: E402
+from belief_plot import (MANUAL, MARGIN_B, MARGIN_L, MARGIN_R, MARGIN_T,  # noqa: E402
                          POINT_KIDNAPPED, RESET, THRESHOLD, Point, Reset, draw_belief_plot)
 
 
@@ -53,3 +53,12 @@ def test_window_hides_old_points():
     pts = [Point(1.0, 0.9, 'kidnapped')]
     img = draw_belief_plot(pts, [], start=0.0, now=500.0, threshold=0.6, window_sec=60.0)
     assert not np.all(img == POINT_KIDNAPPED, axis=2)[MARGIN_T + 1:-MARGIN_B - 1].any()
+
+
+def test_manual_reset_is_gray_not_purple():
+    w, h = 800, 400
+    img = draw_belief_plot([], [Reset(20.0, 'manual', 20.0)], start=0.0, now=40.0,
+                           threshold=0.6, width=w, height=h)
+    xr = round(MARGIN_L + 20.0 / 40.0 * ((w - MARGIN_R) - MARGIN_L))
+    assert np.all(img[:, xr] == MANUAL, axis=1).sum() > (h - MARGIN_B - MARGIN_T) // 2
+    assert not np.all(img[MARGIN_T:h - MARGIN_B, xr] == RESET, axis=1).any()
